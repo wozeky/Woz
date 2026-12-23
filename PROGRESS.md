@@ -31,7 +31,7 @@ Son güncelleme: 2026-12-23
 - [x] Çapraz yığın (Tizen JS ↔ HTTP Range Gateway) E2E test ve açık lisanslı CC0 medya fixture doğrulaması
 - [x] Mimari, araştırma, API, Türkçe kurulum rehberi (WGT DUID imzalama notuyla) ve test sonuçları belgeleri
 - [x] GitHub Actions CI yeşil: Android CI (`51415886358`, 4m07s) ve Tizen CI (`51415710235`, 3m37s)
-- [ ] GitHub Release (`v1.0.0` yayını doğrulanıyor)
+- [x] GitHub Release `v1.0.0` yayınlandı (Release workflow [`51416896674`](https://github.com/wozeky/Woz/actions/runs/51416896674) — APK'lar, `NuvioTVSmart-NuvioRelay-unsigned.wgt`, `SHA256SUMS.txt`)
 - [ ] İleri aşama (tasarım notu, bu sürümde yok): yalnızca uyumsuz sesin dönüştürülmesi ve otomatik güncelleme kontrolü
 
 ## Doğrulama Notu
