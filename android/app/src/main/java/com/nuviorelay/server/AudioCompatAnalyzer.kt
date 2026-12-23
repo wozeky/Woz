@@ -127,7 +127,7 @@ object AudioCompatAnalyzer {
             val idRes = readVint(bytes, pos, limit, keepMarker = true) ?: break
             val sizeRes = readVint(bytes, idRes.nextPos, limit, keepMarker = false) ?: break
             val dataStart = sizeRes.nextPos
-            val dataEnd = if (sizeRes.unknownSize) limit else (dataStart + sizeRes.value.toInt()).coerceAtMost(limit)
+            val dataEnd = if (sizeRes.unknownSize) limit else minOf(dataStart.toLong() + sizeRes.value, limit.toLong()).toInt()
             if (dataEnd < dataStart) break
 
             when (idRes.value) {

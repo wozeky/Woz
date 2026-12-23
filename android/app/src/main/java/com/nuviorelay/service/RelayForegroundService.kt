@@ -37,6 +37,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 class RelayForegroundService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -45,8 +46,19 @@ class RelayForegroundService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
     private var gatewayServer: RelayGatewayServer? = null
     private var discoveryBroadcaster: DiscoveryBroadcaster? = null
+    private var startJob: Job? = null
     private var monitorJob: Job? = null
     private var startedAtMs: Long = 0L
+    private val cleanedUp = AtomicBoolean(false)
+
+    @Volatile
+    private var preserveErrorOnDestroy = false
+
+    @Volatile
+    private var lastNotifTitle: String? = null
+
+    @Volatile
+    private var lastNotifText: String? = null
 
     private val app: RelayApp
         get() = application as RelayApp
@@ -55,6 +67,7 @@ class RelayForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
         ensureNotificationChannel()
     }
 
@@ -66,19 +79,24 @@ class RelayForegroundService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_APPLY_CONFIG -> {
-                val cfg = app.configStore.current()
-                serviceScope.launch {
-                    app.processManager.applyConfig(cfg)
-                }
+                applyConfigInternal()
                 return START_STICKY
             }
             else -> {
+                val cfg = app.configStore.current()
+                val initialNotif = buildNotification(
+                    title = app.localizedContext(this).getString(R.string.notif_title_starting),
+                    text = "127.0.0.1:${cfg.enginePort} / :${cfg.gatewayPort}"
+                )
+                // Always call startForeground() unconditionally first to avoid ForegroundServiceDidNotStartInTimeException
+                startForegroundCompat(initialNotif)
+
                 if (app.serviceState.value == RelayServiceState.RUNNING ||
                     app.serviceState.value == RelayServiceState.STARTING
                 ) {
                     return START_STICKY
                 }
-                startRelay()
+                startRelay(cfg)
                 return START_STICKY
             }
         }
@@ -90,44 +108,66 @@ class RelayForegroundService : Service() {
     }
 
     override fun onDestroy() {
-        cleanup()
+        if (activeInstance === this) {
+            activeInstance = null
+        }
+        cleanup(keepErrorState = preserveErrorOnDestroy)
         serviceScope.cancel()
         super.onDestroy()
     }
 
-    private fun startRelay() {
+    private fun applyConfigInternal() {
         val cfg = app.configStore.current()
+        serviceScope.launch {
+            app.processManager.applyConfig(cfg)
+        }
+    }
+
+    private fun updateDeviceNameInternal() {
+        serviceScope.launch {
+            discoveryBroadcaster?.updateDeviceName()
+        }
+    }
+
+    private fun startRelay(cfg: RelayConfig) {
         val net = app.networkGuard.refresh()
         if (cfg.blockOnMobileData && net.isCellular && !net.isWifiOrEthernet) {
             val msg = "Blocked start: mobile data is active"
             app.diagnostics.warn(TAG, msg)
             app.diagnostics.updateMetrics { it.copy(serviceRunning = false, lastError = msg) }
+            preserveErrorOnDestroy = true
             app.setServiceState(RelayServiceState.ERROR)
-            stopSelf()
+            stopRelayAndSelf(keepErrorState = true)
             return
         }
 
+        cleanedUp.set(false)
+        preserveErrorOnDestroy = false
+        lastNotifTitle = null
+        lastNotifText = null
         app.setServiceState(RelayServiceState.STARTING)
         updateTileState()
-
-        val initialNotif = buildNotification(
-            title = app.localizedContext(this).getString(R.string.notif_title_starting),
-            text = "127.0.0.1:${cfg.enginePort} / :${cfg.gatewayPort}"
-        )
-        startForegroundCompat(initialNotif)
         acquireLocks()
 
-        serviceScope.launch {
+        startJob?.cancel()
+        startJob = serviceScope.launch {
             startedAtMs = System.currentTimeMillis()
             val engineOk = app.processManager.start()
+            if (!isActive || cleanedUp.get()) {
+                return@launch
+            }
             if (!engineOk) {
                 app.diagnostics.error(TAG, "Failed to start TorrServer engine; aborting service")
+                preserveErrorOnDestroy = true
                 app.setServiceState(RelayServiceState.ERROR)
                 stopRelayAndSelf(keepErrorState = true)
                 return@launch
             }
 
             try {
+                if (!isActive || cleanedUp.get()) {
+                    return@launch
+                }
                 val backend = TorrServerEngineBackend(
                     client = app.processManager.client,
                     readyProvider = { app.processManager.ready.value }
@@ -158,7 +198,14 @@ class RelayForegroundService : Service() {
                         }
                     }
                 )
+                if (!isActive || cleanedUp.get()) {
+                    return@launch
+                }
                 gateway.start()
+                if (!isActive || cleanedUp.get()) {
+                    gateway.stop()
+                    return@launch
+                }
                 gatewayServer = gateway
 
                 val broadcaster = DiscoveryBroadcaster(
@@ -168,6 +215,12 @@ class RelayForegroundService : Service() {
                     diagnostics = app.diagnostics
                 )
                 broadcaster.start()
+                if (!isActive || cleanedUp.get()) {
+                    broadcaster.stop()
+                    gateway.stop()
+                    gatewayServer = null
+                    return@launch
+                }
                 discoveryBroadcaster = broadcaster
 
                 app.setServiceState(RelayServiceState.RUNNING)
@@ -184,6 +237,7 @@ class RelayForegroundService : Service() {
                 val msg = "Gateway startup failed: ${e.message}"
                 app.diagnostics.error(TAG, msg)
                 app.diagnostics.updateMetrics { it.copy(serviceRunning = false, lastError = msg) }
+                preserveErrorOnDestroy = true
                 app.setServiceState(RelayServiceState.ERROR)
                 stopRelayAndSelf(keepErrorState = true)
             }
@@ -193,16 +247,22 @@ class RelayForegroundService : Service() {
     private fun startMonitorLoop() {
         monitorJob?.cancel()
         monitorJob = serviceScope.launch {
+            var cellularOnlyStreak = 0
             while (isActive) {
                 delay(2_000L)
                 val cfg = app.configStore.current()
                 val net = app.networkGuard.refresh()
 
-                // Mobile data guard
+                // Debounced mobile data guard (3 consecutive checks ≈ 6s)
                 if (cfg.blockOnMobileData && net.isCellular && !net.isWifiOrEthernet) {
-                    app.diagnostics.warn(TAG, "Mobile data detected while running; stopping relay")
-                    stopRelayAndSelf()
-                    break
+                    cellularOnlyStreak++
+                    if (cellularOnlyStreak >= CELLULAR_STOP_DEBOUNCE_CHECKS) {
+                        app.diagnostics.warn(TAG, "Mobile data detected for ${cellularOnlyStreak * 2}s while running; stopping relay")
+                        stopRelayAndSelf()
+                        break
+                    }
+                } else {
+                    cellularOnlyStreak = 0
                 }
 
                 val gw = gatewayServer
@@ -210,7 +270,7 @@ class RelayForegroundService : Service() {
                 val lanSpeedBps = gw?.getLanSpeedBps() ?: 0L
                 val uptimeSec = if (startedAtMs > 0L) (System.currentTimeMillis() - startedAtMs) / 1000L else 0L
 
-                // Aggregate stats from TorrServer
+                // Aggregate stats from TorrServer using short 3s client timeout
                 var dlBps = 0L
                 var ulBps = 0L
                 var seeds = 0
@@ -220,14 +280,15 @@ class RelayForegroundService : Service() {
                 var cacheCap = cfg.resolve().cacheBytes
 
                 if (app.processManager.ready.value) {
-                    val torrents = app.processManager.client.listTorrents()
+                    val monClient = app.processManager.monitorClient
+                    val torrents = monClient.listTorrents()
                     for (t in torrents) {
                         dlBps += t.downloadSpeedBps
                         ulBps += t.uploadSpeedBps
                         seeds += t.connectedSeeders
                         activePeers += t.activePeers
                         totalPeers += t.totalPeers
-                        val c = app.processManager.client.getCacheStat(t.hash)
+                        val c = monClient.getCacheStat(t.hash)
                         if (c != null) {
                             cacheUsed += c.filledBytes
                             if (c.capacityBytes > 0L) cacheCap = maxOf(cacheCap, c.capacityBytes)
@@ -270,13 +331,15 @@ class RelayForegroundService : Service() {
                 }
 
                 val localized = app.localizedContext(this@RelayForegroundService)
+                val title = localized.getString(R.string.notif_title_running)
                 val ipText = net.lanIpv4?.let { "$it:${cfg.gatewayPort}" } ?: ":${cfg.gatewayPort}"
                 val statusLine = "$ipText · ↓ ${formatSpeed(dlBps)} · S:$seeds P:$activePeers"
-                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                nm.notify(
-                    NOTIFICATION_ID,
-                    buildNotification(localized.getString(R.string.notif_title_running), statusLine)
-                )
+                if (title != lastNotifTitle || statusLine != lastNotifText) {
+                    lastNotifTitle = title
+                    lastNotifText = statusLine
+                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    nm.notify(NOTIFICATION_ID, buildNotification(title, statusLine))
+                }
 
                 if (idleTimeoutSec > 0L && idleRemainingSec == 0L && activeStreams == 0) {
                     app.diagnostics.info(TAG, "Idle shutdown reached (${cfg.idleShutdownMinutes}m); stopping relay")
@@ -315,6 +378,9 @@ class RelayForegroundService : Service() {
     }
 
     private fun stopRelayAndSelf(keepErrorState: Boolean = false) {
+        if (keepErrorState) {
+            preserveErrorOnDestroy = true
+        }
         cleanup(keepErrorState)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -326,6 +392,12 @@ class RelayForegroundService : Service() {
     }
 
     private fun cleanup(keepErrorState: Boolean = false) {
+        if (!cleanedUp.compareAndSet(false, true)) return
+        val preserveError = keepErrorState || preserveErrorOnDestroy
+
+        startJob?.cancel()
+        startJob = null
+
         monitorJob?.cancel()
         monitorJob = null
 
@@ -349,7 +421,7 @@ class RelayForegroundService : Service() {
                 idleRemainingSec = -1L
             )
         }
-        if (!keepErrorState) {
+        if (!preserveError) {
             app.setServiceState(RelayServiceState.STOPPED)
         }
         updateTileState()
@@ -470,12 +542,28 @@ class RelayForegroundService : Service() {
         private const val TAG = "RelayService"
         private const val CHANNEL_ID = "nuvio_relay_channel"
         private const val NOTIFICATION_ID = 1001
+        private const val CELLULAR_STOP_DEBOUNCE_CHECKS = 3
 
         const val ACTION_START = "com.nuviorelay.action.START"
         const val ACTION_STOP = "com.nuviorelay.action.STOP"
         const val ACTION_APPLY_CONFIG = "com.nuviorelay.action.APPLY_CONFIG"
 
-        fun start(context: Context) {
+        @Volatile
+        private var activeInstance: RelayForegroundService? = null
+
+        fun start(context: Context): Boolean {
+            val app = context.applicationContext as? RelayApp
+            if (app != null) {
+                val cfg = app.configStore.current()
+                val net = app.networkGuard.refresh()
+                if (cfg.blockOnMobileData && net.isCellular && !net.isWifiOrEthernet) {
+                    val msg = "Blocked start: mobile data is active"
+                    app.diagnostics.warn(TAG, msg)
+                    app.diagnostics.updateMetrics { it.copy(serviceRunning = false, lastError = msg) }
+                    app.setServiceState(RelayServiceState.ERROR)
+                    return false
+                }
+            }
             val intent = Intent(context, RelayForegroundService::class.java).apply {
                 action = ACTION_START
             }
@@ -484,21 +572,23 @@ class RelayForegroundService : Service() {
             } else {
                 context.startService(intent)
             }
+            return true
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, RelayForegroundService::class.java).apply {
-                action = ACTION_STOP
-            }
-            context.startService(intent)
+            context.stopService(Intent(context, RelayForegroundService::class.java))
         }
 
-        fun applyConfig(context: Context) {
+        fun applyConfig(@Suppress("UNUSED_PARAMETER") context: Context) {
+            val instance = activeInstance ?: return
             if (RelayApp.instance.serviceState.value != RelayServiceState.RUNNING) return
-            val intent = Intent(context, RelayForegroundService::class.java).apply {
-                action = ACTION_APPLY_CONFIG
-            }
-            context.startService(intent)
+            instance.applyConfigInternal()
+        }
+
+        fun updateDeviceName() {
+            val instance = activeInstance ?: return
+            if (RelayApp.instance.serviceState.value != RelayServiceState.RUNNING) return
+            instance.updateDeviceNameInternal()
         }
 
         private fun formatSpeed(bps: Long): String {

@@ -37,6 +37,9 @@ export function createTizenStreamingServerResolverMethods01() {
   };
 
   return {
+    isRelayActive() {
+      return Platform.isTizen() && isRelayEnabled();
+    },
     supportsP2p() {
       return Platform.isTizen() && (TizenCapabilities.canUseP2p() || isRelayEnabled());
     },
@@ -127,13 +130,23 @@ export function createTizenStreamingServerResolverMethods01() {
         return null;
       }
     },
-    async remove(infoHash, { baseUrl = "", timeoutMs = 2500 } = {}) {
+    async remove(infoHash, { baseUrl = "", baseUrlKind = "", relayDeviceId = "", timeoutMs = 2500 } = {}) {
       const normalizedHash = normalizeInfoHash(infoHash);
       if (!normalizedHash || !Platform.isTizen()) {
         return { status: "unsupported" };
       }
-      if (RelayPlaybackCoordinator?.getActiveSession?.()?.infoHash === normalizedHash) {
-        return RelayPlaybackCoordinator.releaseActiveTorrent(normalizedHash);
+      const matchesActiveRelay = RelayPlaybackCoordinator?.getActiveSession?.()?.infoHash === normalizedHash;
+      if (baseUrlKind === "nuvio-relay" || matchesActiveRelay) {
+        if (matchesActiveRelay && typeof RelayPlaybackCoordinator?.releaseActiveTorrent === "function") {
+          return RelayPlaybackCoordinator.releaseActiveTorrent(normalizedHash);
+        }
+        if (typeof RelayPlaybackCoordinator?.dropOnPageExit === "function") {
+          const sent = RelayPlaybackCoordinator.dropOnPageExit(normalizedHash, { relayDeviceId });
+          return sent
+            ? { status: "success", baseUrlKind: "nuvio-relay", infoHash: normalizedHash }
+            : { status: "unavailable", detail: "Relay phone unavailable for deferred drop" };
+        }
+        return { status: "unavailable", detail: "Relay drop handler unavailable" };
       }
       const existingRequest = removeRequestsByInfoHash.get(normalizedHash);
       if (existingRequest) {

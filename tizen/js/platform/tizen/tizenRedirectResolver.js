@@ -56,6 +56,28 @@ export function describeSourceHost(value = "") {
   return parsed ? parsed.host : null;
 }
 
+function isPrivateLanIpv4Host(hostname = "") {
+  const parts = String(hostname || "")
+    .trim()
+    .split(".");
+  if (parts.length !== 4) {
+    return false;
+  }
+  const nums = parts.map((part) => Number(part));
+  if (nums.some((num, idx) => !Number.isInteger(num) || num < 0 || num > 255 || !/^\d{1,3}$/.test(parts[idx]))) {
+    return false;
+  }
+  const [first, second] = nums;
+  if (first === 10) return true;
+  if (first === 172 && second >= 16 && second <= 31) return true;
+  if (first === 192 && second === 168) return true;
+  return false;
+}
+
+function isPrivateLanRelayUrl(parsed) {
+  return Boolean(parsed && /^\/stream\//i.test(parsed.pathname || "") && isPrivateLanIpv4Host(parsed.hostname));
+}
+
 export async function resolveTizenDirectRedirect(
   sourceUrl = "",
   headers = {},
@@ -67,6 +89,7 @@ export async function resolveTizenDirectRedirect(
 
   if (!parsed) return skip("not-http");
   if (LOCAL_HOSTS.has(parsed.hostname)) return skip("local");
+  if (isPrivateLanRelayUrl(parsed)) return skip("local-relay");
   if (isAdaptiveManifestUrl(parsed)) return skip("adaptive-manifest");
   if (hasHeadersThatCannotBeReplayed(headers)) return skip("request-headers");
   if (typeof fetchImpl !== "function") return skip("no-fetch");
@@ -74,14 +97,16 @@ export async function resolveTizenDirectRedirect(
   const controller = typeof AbortController === "function" ? new AbortController() : null;
   let timer = null;
   try {
-    const request = fetchImpl(originalUrl, {
+    const fetchOptions = {
       method: "GET",
       headers: { Range: "bytes=0-0" },
       redirect: "follow",
       cache: "no-store",
       credentials: "omit",
       signal: controller?.signal
-    });
+    };
+    const request =
+      fetchImpl === globalThis.fetch ? globalThis.fetch(originalUrl, fetchOptions) : fetchImpl(originalUrl, fetchOptions);
     const timeout = new Promise((_, reject) => {
       timer = setTimeout(() => {
         controller?.abort?.();

@@ -84,6 +84,9 @@ function unwrapTrack(trackOrOption) {
   if (!trackOrOption || typeof trackOrOption !== "object") {
     return {};
   }
+  if (trackOrOption.entry?.track && typeof trackOrOption.entry.track === "object") {
+    return trackOrOption.entry.track;
+  }
   return trackOrOption.track && typeof trackOrOption.track === "object" ? trackOrOption.track : trackOrOption;
 }
 
@@ -108,6 +111,7 @@ function extractTrackLanguage(trackOrOption) {
       trackOrOption?.languageKey ||
       trackOrOption?.language ||
       trackOrOption?.languageText ||
+      trackOrOption?.entry?.language ||
       ""
   );
 }
@@ -118,19 +122,35 @@ function extractTrackCodecText(trackOrOption) {
   if (authoritative) {
     return authoritative;
   }
-  return String(
-    track.codec ||
-      track.codecs ||
-      track.audioCodec ||
-      track.codec_name ||
-      track.sampleMimeType ||
-      track.mimeType ||
-      track.title ||
-      track.label ||
-      trackOrOption?.metadata ||
-      trackOrOption?.label ||
-      ""
-  ).trim();
+  const candidates = [
+    track.codec,
+    track.codecs,
+    track.audioCodec,
+    track.codec_name,
+    track.sampleMimeType,
+    track.mimeType,
+    trackOrOption?.secondary,
+    trackOrOption?.entry?.secondary,
+    trackOrOption?.metadata,
+    trackOrOption?.entry?.metadata,
+    track.title,
+    track.label,
+    trackOrOption?.label,
+    trackOrOption?.entry?.label
+  ];
+  for (const candidate of candidates) {
+    const text = String(candidate || "").trim();
+    if (text && detectCodecName(text)) {
+      return text;
+    }
+  }
+  for (const candidate of candidates) {
+    const text = String(candidate || "").trim();
+    if (text) {
+      return text;
+    }
+  }
+  return "";
 }
 
 function detectCodecName(rawText) {
@@ -143,6 +163,9 @@ function detectCodecName(rawText) {
   }
   if (/\btruehd\b/i.test(text) && /\batmos\b/i.test(text)) {
     return "TrueHD Atmos";
+  }
+  if (/\be-ac-3\b/i.test(text) && !/\bjoc\b|\batmos\b/i.test(text)) {
+    return "E-AC-3";
   }
   const formatted = formatAudioCodecName(text);
   if (formatted) {

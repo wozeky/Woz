@@ -236,7 +236,7 @@ export function createPlayerScreenMethods35() {
             : await TizenStreamingServerResolver.resolve(streamCandidate, resolveContext);
           if (!this.isActiveMountToken(mountToken)) {
             stopPreResolveEngineFsKeepAlive();
-            const resolvedEngineFs = result?.stream?.engineFs || null;
+            const resolvedEngineFs = result?.stream?.engineFs || result?.stream?.tizenP2p || null;
             if (resolvedEngineFs?.infoHash) {
               void this.cleanupEngineFsState(resolvedEngineFs, "stale-p2p-resolve", {
                 deferMs: 0
@@ -263,12 +263,28 @@ export function createPlayerScreenMethods35() {
               internals.RelaySettingsStore?.get?.()?.codecWarningsEnabled !== false &&
               typeof internals.evaluatePlaybackRisks === "function"
             ) {
+              const probeTracks =
+                result.stream.tizenP2p?.audioProbe?.tracks ||
+                streamCandidate.tizenP2p?.audioProbe?.tracks ||
+                (typeof PlayerController.getAvPlayAudioTracks === "function"
+                  ? PlayerController.getAvPlayAudioTracks()
+                  : []) ||
+                [];
+              const torrentStat =
+                result.stream.tizenP2p?.baseUrlKind === "nuvio-relay" &&
+                typeof internals.RelayPlaybackCoordinator?.getLastTorrentStat === "function"
+                  ? internals.RelayPlaybackCoordinator.getLastTorrentStat()
+                  : null;
               this.relayRiskWarnings = internals.evaluatePlaybackRisks({
                 stream: streamCandidate,
+                audioTracks: probeTracks,
+                torrentStat,
                 lanSpeedMbps: internals.RelayPlaybackCoordinator?.getLastLanSpeedResult?.()?.downloadMbps ?? null
               });
+              internals.RelayPlaybackCoordinator?.recordPlaybackRisks?.(this.relayRiskWarnings);
             } else {
               this.relayRiskWarnings = [];
+              internals.RelayPlaybackCoordinator?.recordPlaybackRisks?.([]);
             }
           } else {
             resolveFailureStatus = result?.status || "p2p-failed";
@@ -293,25 +309,28 @@ export function createPlayerScreenMethods35() {
           if (!this.isActiveMountToken(mountToken)) {
             return;
           }
+          const isP2pDisabled = !p2pEnabled && !relayEnabled && canResolveP2p;
           const startupMessage =
             fallbackError ||
-            (tizenP2pUnsupported
-              ? t("player_error_tizen_p2p_unsupported", {}, "Torrent/P2P streaming is not supported on this TV.")
-              : !p2pEnabled && canResolveP2p
-                ? t("player_error_p2p_disabled", {}, "P2P streaming is disabled. Enable P2P in Settings to play torrent streams.")
-                : canUseP2p
-                  ? t(
-                      "player_error_failed_start_torrent",
-                      [t("player_error_playback_fallback", {}, "Playback error")],
-                      "Failed to start torrent: %1$s"
-                    )
-                  : t("player_error_playback_fallback", {}, "Playback error"));
+            (relayEnabled && resolveFailureDetail
+              ? resolveFailureDetail
+              : tizenP2pUnsupported
+                ? t("player_error_tizen_p2p_unsupported", {}, "Torrent/P2P streaming is not supported on this TV.")
+                : isP2pDisabled
+                  ? t("player_error_p2p_disabled", {}, "P2P streaming is disabled. Enable P2P in Settings to play torrent streams.")
+                  : canUseP2p
+                    ? t(
+                        "player_error_failed_start_torrent",
+                        [t("player_error_playback_fallback", {}, "Playback error")],
+                        "Failed to start torrent: %1$s"
+                      )
+                    : t("player_error_playback_fallback", {}, "Playback error"));
           if (!this.hasPresentedPlaybackFrame) {
             this.showStartupError(startupMessage, {
               streamCandidate,
               reason: tizenP2pUnsupported
                 ? "tizen-p2p-unsupported"
-                : !p2pEnabled && canResolveP2p
+                : isP2pDisabled
                   ? "p2p-disabled"
                   : canUseP2p
                     ? "p2p-resolve"
@@ -321,18 +340,21 @@ export function createPlayerScreenMethods35() {
             });
             return;
           }
-          const sourceErrorMessage = tizenP2pUnsupported
-            ? t("player_error_tizen_p2p_unsupported", {}, "Torrent/P2P streaming is not supported on this TV.")
-            : !p2pEnabled && canResolveP2p
-              ? t("player_error_p2p_disabled", {}, "P2P streaming is disabled. Enable P2P in Settings to play torrent streams.")
-              : canUseP2p
-                ? t("stream.p2p.failed", {}, "Could not start this torrent stream.")
-                : fallbackError || t("stream.debrid.unavailable", {}, "This Debrid source needs a configured Debrid account.");
+          const sourceErrorMessage =
+            relayEnabled && resolveFailureDetail
+              ? resolveFailureDetail
+              : tizenP2pUnsupported
+                ? t("player_error_tizen_p2p_unsupported", {}, "Torrent/P2P streaming is not supported on this TV.")
+                : isP2pDisabled
+                  ? t("player_error_p2p_disabled", {}, "P2P streaming is disabled. Enable P2P in Settings to play torrent streams.")
+                  : canUseP2p
+                    ? t("stream.p2p.failed", {}, "Could not start this torrent stream.")
+                    : fallbackError || t("stream.debrid.unavailable", {}, "This Debrid source needs a configured Debrid account.");
           this.sourcesError = this.formatPlaybackErrorForSources(sourceErrorMessage, {
             streamCandidate,
             reason: tizenP2pUnsupported
               ? "tizen-p2p-unsupported"
-              : !p2pEnabled && canResolveP2p
+              : isP2pDisabled
                 ? "p2p-disabled"
                 : canUseP2p
                   ? "p2p-resolve"

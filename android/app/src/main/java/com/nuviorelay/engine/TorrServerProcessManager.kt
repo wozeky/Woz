@@ -52,6 +52,12 @@ class TorrServerProcessManager(
         baseUrlProvider = { "http://127.0.0.1:${configProvider().enginePort}" }
     )
 
+    val monitorClient: TorrServerClient = TorrServerClient(
+        baseUrlProvider = { "http://127.0.0.1:${configProvider().enginePort}" },
+        connectTimeoutMs = 2_000,
+        readTimeoutMs = 3_000
+    )
+
     fun start(): Boolean {
         stopping = false
         restartCount = 0
@@ -79,6 +85,12 @@ class TorrServerProcessManager(
 
     fun applyConfig(config: RelayConfig): Boolean {
         if (!_ready.value) return false
+        val desiredSets = EngineProfileMapper.toBtSetsJson(config, cacheDir.absolutePath)
+        val currentSets = client.getSettings()
+        if (currentSets != null && btRelevantSettingsEqual(currentSets, desiredSets)) {
+            diagnostics.info(TAG, "BTSets unchanged; skipping settings update")
+            return true
+        }
         val body = EngineProfileMapper.toSettingsRequestBody(config, cacheDir.absolutePath)
         val ok = client.updateSettings(body)
         if (ok) {
@@ -92,10 +104,45 @@ class TorrServerProcessManager(
         return ok
     }
 
+    private fun btRelevantSettingsEqual(current: org.json.JSONObject, desired: org.json.JSONObject): Boolean {
+        val longKeys = listOf("CacheSize")
+        val intKeys = listOf("ReaderReadAHead", "PreloadCache", "ConnectionsLimit", "UploadRateLimit")
+        val boolKeys = listOf("UseDisk", "RemoveCacheOnDrop", "DisableUpload", "EnableBonjour")
+        val stringKeys = listOf("TorrentsSavePath")
+
+        for (k in longKeys) {
+            if (!current.has(k) || current.optLong(k, Long.MIN_VALUE) != desired.optLong(k)) return false
+        }
+        for (k in intKeys) {
+            if (!current.has(k) || current.optInt(k, Int.MIN_VALUE) != desired.optInt(k)) return false
+        }
+        for (k in boolKeys) {
+            if (!current.has(k) || current.optBoolean(k) != desired.optBoolean(k)) return false
+        }
+        for (k in stringKeys) {
+            if (!current.has(k) || current.optString(k, "\u0000") != desired.optString(k)) return false
+        }
+        return true
+    }
+
     fun clearDiskCache(): Boolean {
         return try {
+            val wasRunningWithDisk = _ready.value && configProvider().useDiskCache
+            if (wasRunningWithDisk) {
+                // Drop active torrents first so TorrServer releases open cache files
+                try {
+                    client.listTorrents().forEach { t ->
+                        client.dropTorrent(t.hash)
+                    }
+                } catch (_: Exception) {
+                }
+                stop()
+            }
             if (cacheDir.exists()) {
                 cacheDir.listFiles()?.forEach { it.deleteRecursively() }
+            }
+            if (wasRunningWithDisk) {
+                start()
             }
             diagnostics.info(TAG, "Cleared TorrServer cache directory")
             true
@@ -124,6 +171,17 @@ class TorrServerProcessManager(
         )
 
         destroyProcess()
+
+        // Gracefully shut down any orphaned TorrServer instance listening on the same port
+        if (client.echo()) {
+            diagnostics.warn(TAG, "Orphaned TorrServer detected on :${config.enginePort}; shutting it down before start")
+            client.shutdown()
+            val shutdownDeadline = System.currentTimeMillis() + 2_000L
+            while (System.currentTimeMillis() < shutdownDeadline && client.echo()) {
+                Thread.sleep(100L)
+            }
+        }
+
         dataDir.mkdirs()
         cacheDir.mkdirs()
 
@@ -147,6 +205,11 @@ class TorrServerProcessManager(
                     break
                 }
                 if (client.echo()) {
+                    if (!proc.isAlive) {
+                        val exit = try { proc.exitValue() } catch (_: Exception) { -1 }
+                        diagnostics.error(TAG, "TorrServer responded to echo but child exited with code $exit")
+                        break
+                    }
                     _ready.value = true
                     diagnostics.updateMetrics { it.copy(engineReady = true, lastError = null) }
                     diagnostics.info(TAG, "TorrServer ready on loopback 127.0.0.1:${config.enginePort}")

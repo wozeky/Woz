@@ -14,6 +14,7 @@ import java.nio.charset.StandardCharsets
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
@@ -45,6 +46,7 @@ class InMemorySecretStorage : SecretStorage {
 class EncryptedPrefsSecretStorage(context: Context) : SecretStorage {
     private val prefs: SharedPreferences =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val keyLock = Any()
 
     override fun getString(key: String): String? {
         val raw = prefs.getString(key, null) ?: return null
@@ -62,6 +64,19 @@ class EncryptedPrefsSecretStorage(context: Context) : SecretStorage {
     }
 
     override fun putString(key: String, value: String) {
+        try {
+            encryptAndSave(key, value)
+        } catch (_: Exception) {
+            try {
+                resetKey()
+                encryptAndSave(key, value)
+            } catch (_: Exception) {
+                // Never crash the app on transient or corrupted AndroidKeyStore failures
+            }
+        }
+    }
+
+    private fun encryptAndSave(key: String, value: String) {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
         val iv = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
@@ -76,7 +91,17 @@ class EncryptedPrefsSecretStorage(context: Context) : SecretStorage {
         prefs.edit().remove(key).apply()
     }
 
-    private fun getOrCreateKey(): SecretKey {
+    private fun resetKey() = synchronized(keyLock) {
+        try {
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            if (keyStore.containsAlias(KEY_ALIAS)) {
+                keyStore.deleteEntry(KEY_ALIAS)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun getOrCreateKey(): SecretKey = synchronized(keyLock) {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         val existing = keyStore.getKey(KEY_ALIAS, null)
         if (existing is SecretKey) return existing
@@ -278,7 +303,7 @@ class SecurityManager(
     fun generatePin(): String = synchronized(lock) {
         val now = clockMs()
         val num = random.nextInt(1_000_000)
-        val pin = String.format("%06d", num)
+        val pin = String.format(Locale.US, "%06d", num)
         val lockedUntil = if (_pinState.value.lockedUntilMs > now) _pinState.value.lockedUntilMs else 0L
         _pinState.value = ActivePinState(
             pin = pin,
@@ -413,7 +438,7 @@ class SecurityManager(
         } ?: return null
 
         val now = clockMs()
-        if (now - matched.lastSeenAtMs > 15_000L) {
+        if (now - matched.lastSeenAtMs > LAST_SEEN_PERSIST_INTERVAL_MS) {
             val updated = _pairedDevices.value.map {
                 if (it.tvId == matched.tvId) it.copy(lastSeenAtMs = now) else it
             }
@@ -421,6 +446,10 @@ class SecurityManager(
             savePairedDevices(updated)
         }
         return matched
+    }
+
+    fun pruneExpiredPendingRequests() = synchronized(lock) {
+        pruneRequestsLocked()
     }
 
     fun revokeDevice(tvId: String): Boolean = synchronized(lock) {
@@ -535,6 +564,7 @@ class SecurityManager(
         const val PIN_LOCKOUT_MS: Long = 60L * 1000L
         const val MAX_PIN_ATTEMPTS: Int = 5
         const val PAIR_REQUEST_TTL_MS: Long = 5L * 60L * 1000L
+        const val LAST_SEEN_PERSIST_INTERVAL_MS: Long = 5L * 60L * 1000L
 
         private const val KEY_DEVICE_ID = "relay_device_id"
         private const val KEY_PAIRED_DEVICES = "relay_paired_devices"
@@ -546,6 +576,10 @@ class SecurityManager(
             "(?i)(\"(?:token|streamToken|issuedToken|pin|authorization)\"\\s*:\\s*\")([^\"]*)(\")"
         )
         private val STREAM_PATH_REGEX = Regex("(/stream/)([^/?#\\s]+)(/)")
+        private val EXPANDED_V4_MAPPED_REGEX = Regex(
+            "^(?:0{1,4}:){5}ffff:(\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3})$",
+            RegexOption.IGNORE_CASE
+        )
 
         fun generateUrlSafeToken(numBytes: Int = 32, random: SecureRandom = SecureRandom()): String {
             val bytes = ByteArray(numBytes)
@@ -558,20 +592,46 @@ class SecurityManager(
                 .digest(value.toByteArray(StandardCharsets.UTF_8))
             val sb = StringBuilder(digest.size * 2)
             for (b in digest) {
-                sb.append(String.format("%02x", b))
+                sb.append(String.format(Locale.US, "%02x", b))
             }
             return sb.toString()
         }
 
         fun isPrivateLanIpv4(rawIp: String): Boolean {
-            val ip = rawIp.removePrefix("/").substringBefore("%").trim()
+            val ip = rawIp.removePrefix("/").substringBefore("%").trim().lowercase(Locale.US)
+            if (ip.isEmpty()) return false
             if (ip == "::1" || ip == "0:0:0:0:0:0:0:1") return true
-            val normalized = if (ip.startsWith("::ffff:", ignoreCase = true)) {
-                ip.substring(7)
-            } else {
-                ip
+            if (ip.startsWith("::ffff:")) {
+                return isPrivateIpv4Literal(ip.substring(7))
             }
-            val parts = normalized.split(".")
+            val expandedMapped = EXPANDED_V4_MAPPED_REGEX.matchEntire(ip)
+            if (expandedMapped != null) {
+                return isPrivateIpv4Literal(expandedMapped.groupValues[1])
+            }
+            if (ip.contains(':')) {
+                val firstGroup = ip.substringBefore(':')
+                if (firstGroup.isNotEmpty() && firstGroup.length <= 4 &&
+                    firstGroup.all { it in '0'..'9' || it in 'a'..'f' }
+                ) {
+                    val v = firstGroup.toInt(16)
+                    // IPv6 link-local fe80::/10 (fe80..febf)
+                    if (v in 0xFE80..0xFEBF) return true
+                    // IPv6 Unique Local Address fc00::/7 (fc00..fdff)
+                    if (v in 0xFC00..0xFDFF) return true
+                }
+                // Check expanded loopback with leading zeros
+                val groups = ip.split(':')
+                if (groups.size == 8 && groups.all { g -> g.isNotEmpty() && g.length <= 4 && g.all { it in '0'..'9' || it in 'a'..'f' } }) {
+                    val isLoopback = (0..6).all { groups[it].toInt(16) == 0 } && groups[7].toInt(16) == 1
+                    if (isLoopback) return true
+                }
+                return false
+            }
+            return isPrivateIpv4Literal(ip)
+        }
+
+        private fun isPrivateIpv4Literal(candidate: String): Boolean {
+            val parts = candidate.split(".")
             if (parts.size != 4) return false
             val octets = IntArray(4)
             for (i in 0 until 4) {

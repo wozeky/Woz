@@ -3,6 +3,7 @@ package com.nuviorelay
 import android.app.Application
 import android.content.Context
 import android.content.res.Configuration
+import android.content.res.Resources
 import com.nuviorelay.core.DiagnosticsCollector
 import com.nuviorelay.core.EncryptedPrefsSecretStorage
 import com.nuviorelay.core.NetworkGuard
@@ -58,8 +59,11 @@ class RelayApp : Application() {
 
     fun localizedContext(base: Context = this): Context {
         val lang = configStore.current().languageOverride
-        if (lang == "system") return base
-        val locale = Locale.forLanguageTag(lang)
+        val locale = if (lang == "tr" || lang == "en") {
+            Locale.forLanguageTag(lang)
+        } else {
+            Resources.getSystem().configuration.locales[0]
+        }
         Locale.setDefault(locale)
         val cfg = Configuration(base.resources.configuration)
         cfg.setLocale(locale)

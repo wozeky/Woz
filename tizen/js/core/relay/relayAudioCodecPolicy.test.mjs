@@ -90,3 +90,53 @@ test("evaluatePlaybackRisks emits no warnings for healthy low-bitrate compatible
   });
   assert.deepEqual(risks, []);
 });
+
+test("isTrackCompatibleWithTizenAvPlay and selectBestCompatibleAudioTrack handle entry.track, secondary, and entry.metadata", () => {
+  const options = [
+    {
+      label: "English",
+      languageKey: "en",
+      secondary: "TrueHD Atmos 7.1",
+      entry: {
+        label: "English",
+        track: { language: "eng", label: "English" }
+      }
+    },
+    {
+      label: "English",
+      languageKey: "en",
+      entry: {
+        label: "English",
+        metadata: "DTS-HD MA 5.1",
+        track: { language: "eng", label: "English" }
+      }
+    },
+    {
+      label: "English",
+      languageKey: "en",
+      entry: {
+        label: "English",
+        secondary: "E-AC-3 5.1",
+        track: { language: "eng", label: "English" }
+      }
+    },
+    {
+      label: "English",
+      languageKey: "en",
+      entry: {
+        label: "English · AC-3 5.1",
+        track: { language: "eng", label: "English" }
+      }
+    }
+  ];
+
+  assert.equal(isTrackCompatibleWithTizenAvPlay(options[0]).compatible, false);
+  assert.equal(isTrackCompatibleWithTizenAvPlay(options[1]).compatible, false);
+  assert.equal(isTrackCompatibleWithTizenAvPlay(options[2]).compatible, true);
+  assert.equal(isTrackCompatibleWithTizenAvPlay(options[2]).codec, "E-AC-3");
+  assert.equal(isTrackCompatibleWithTizenAvPlay(options[3]).compatible, true);
+  assert.equal(isTrackCompatibleWithTizenAvPlay(options[3]).codec, "AC-3");
+
+  const picked = selectBestCompatibleAudioTrack(options, "en");
+  assert.equal(picked, options[2]);
+});

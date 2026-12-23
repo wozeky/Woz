@@ -137,8 +137,16 @@ export function createPlayerVideoEventHandlers(video, isTizenAvPlayPlayback) {
       mediaErrorCode === 2 ||
       avplayError.includes("connection") ||
       avplayError.includes("disconnected") ||
+      avplayError.includes("generic") ||
+      avplayError.includes("http") ||
+      avplayError.includes("timeout") ||
+      avplayError.includes("invalid_uri") ||
       normalizedPlaybackErrorDetail.includes("network") ||
-      normalizedPlaybackErrorDetail.includes("failed");
+      normalizedPlaybackErrorDetail.includes("failed") ||
+      normalizedPlaybackErrorDetail.includes("generic") ||
+      normalizedPlaybackErrorDetail.includes("http") ||
+      normalizedPlaybackErrorDetail.includes("timeout") ||
+      normalizedPlaybackErrorDetail.includes("invalid_uri");
     if (
       isNuvioRelayStream &&
       isRelayDisconnectError &&
@@ -146,7 +154,9 @@ export function createPlayerVideoEventHandlers(video, isTizenAvPlayPlayback) {
       typeof internals.RelayPlaybackCoordinator?.tryFailoverOnDisconnect === "function"
     ) {
       this.relayFailoverInFlight = true;
-      const resumeSeconds = Number(this.getPlaybackCurrentSeconds?.() || 0);
+      const liveSeconds = Number(this.getPlaybackCurrentSeconds?.() || 0);
+      const resumeSeconds = liveSeconds > 0 ? liveSeconds : Number(this.pendingPlaybackRestore?.timeSeconds || 0);
+      this.clearPlaybackStallGuard?.();
       try {
         const failover = await internals.RelayPlaybackCoordinator.tryFailoverOnDisconnect(
           currentSourceCandidate,
@@ -156,9 +166,11 @@ export function createPlayerVideoEventHandlers(video, isTizenAvPlayPlayback) {
           return;
         }
         if (failover?.status === "failover" && failover.stream?.url) {
-          Object.assign(currentSourceCandidate, failover.stream);
+          if (currentSourceCandidate) {
+            Object.assign(currentSourceCandidate, failover.stream);
+          }
           this.streamCandidates = (this.streamCandidates || []).map((entry) =>
-            entry.id === currentSourceCandidate.id ? { ...entry, ...failover.stream } : entry
+            currentSourceCandidate && entry.id === currentSourceCandidate.id ? { ...entry, ...failover.stream } : entry
           );
           this.pendingPlaybackRestore = {
             timeSeconds: failover.resumeSeconds,

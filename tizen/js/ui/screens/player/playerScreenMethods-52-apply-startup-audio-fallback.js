@@ -35,7 +35,7 @@ export function createPlayerScreenMethods52() {
         typeof internals.selectBestCompatibleAudioTrack === "function"
       ) {
         const preferredLang = String(
-          this.getStartupPreferredAudioLanguage?.() ||
+          (this.getStartupPreferredAudioLanguageTargets?.() || [])[0] ||
             internals.PlayerSettingsStore?.get?.()?.preferredAudioLanguage ||
             ""
         ).trim();

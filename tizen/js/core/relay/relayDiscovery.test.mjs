@@ -139,3 +139,83 @@ test("warmUp debounces repeated background checks within 10s", async () => {
   await warmUp({ store, pingImpl });
   assert.equal(pingCount, 1);
 });
+
+test("rejects 0.0.0.0, 127.0.0.1, 169.254.x, and 224+ prefixes everywhere", () => {
+  const store = makeStore([]);
+  store.set({ lastSubnetPrefix: "0.0.0" });
+  assert.equal(store.get().lastSubnetPrefix, "");
+  store.set({ lastSubnetPrefix: "127.0.0" });
+  assert.equal(store.get().lastSubnetPrefix, "");
+  store.set({ lastSubnetPrefix: "169.254.10" });
+  assert.equal(store.get().lastSubnetPrefix, "");
+  store.set({ lastSubnetPrefix: "224.0.0" });
+  assert.equal(store.get().lastSubnetPrefix, "");
+  store.set({ lastSubnetPrefix: "192.168.50" });
+  assert.equal(store.get().lastSubnetPrefix, "192.168.50");
+
+  for (const badIp of ["0.0.0.0", "127.0.0.1", "169.254.44.12", "224.0.0.1", "239.255.255.250", "8.8.8.8"]) {
+    const cleanStore = makeStore([]);
+    assert.equal(
+      detectLocalSubnetPrefix({
+        store: cleanStore,
+        runtime: { webapis: { network: { getIp: () => badIp } } }
+      }),
+      "192.168.1"
+    );
+  }
+});
+
+test("discoverAllLanPhones scans multiple subnets and only persists lastSubnetPrefix when a phone is found and not aborted", async () => {
+  const store = makeStore([]);
+  const scannedSubnets = new Set();
+
+  // No phones found -> does NOT overwrite lastSubnetPrefix.
+  store.set({ lastSubnetPrefix: "10.0.0" });
+  const emptyFound = await discoverAllLanPhones({
+    store,
+    runtime: {},
+    concurrency: 32,
+    pingImpl: async (ip) => {
+      scannedSubnets.add(ip.split(".").slice(0, 3).join("."));
+      throw new Error("timeout");
+    }
+  });
+  assert.equal(emptyFound.length, 0);
+  assert.deepEqual(Array.from(scannedSubnets).sort(), ["10.0.0", "192.168.0", "192.168.1"]);
+  assert.equal(store.get().lastSubnetPrefix, "10.0.0");
+
+  // Phone found on secondary subnet 192.168.0 -> stops scanning further and saves 192.168.0.
+  const multiFound = await discoverAllLanPhones({
+    store,
+    runtime: { webapis: { network: { getIp: () => "192.168.1.22" } } },
+    concurrency: 32,
+    pingImpl: async (ip) => {
+      if (ip === "192.168.0.105") {
+        return { deviceId: "phone-0", deviceName: "Phone Zero", port: 8765, engineReady: true, latencyMs: 4 };
+      }
+      throw new Error("timeout");
+    }
+  });
+  assert.equal(multiFound.length, 1);
+  assert.equal(multiFound[0].ip, "192.168.0.105");
+  assert.equal(store.get().lastSubnetPrefix, "192.168.0");
+
+  // Aborted scan does NOT overwrite lastSubnetPrefix even if a phone responded before abort.
+  const controller = new AbortController();
+  const abortedFound = await discoverAllLanPhones({
+    store,
+    runtime: {},
+    subnetPrefix: "10.10.10",
+    concurrency: 1,
+    signal: controller.signal,
+    pingImpl: async (ip) => {
+      controller.abort();
+      if (ip === "10.10.10.100") {
+        return { deviceId: "phone-aborted", deviceName: "Aborted", port: 8765, engineReady: true, latencyMs: 1 };
+      }
+      throw new Error("aborted");
+    }
+  });
+  assert.equal(abortedFound.length, 1);
+  assert.equal(store.get().lastSubnetPrefix, "192.168.0");
+});

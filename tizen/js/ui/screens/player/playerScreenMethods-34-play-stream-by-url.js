@@ -304,10 +304,12 @@ export function createPlayerScreenMethods34() {
           preserveTrackSelections: preserveWebOsTrackSelections,
           forceLocalProxy: this.tizenLocalProxyRequiredUrl === normalizedStreamUrl
         };
-        LastPlaybackStore.remember({
-          url: /^https?:\/\//i.test(normalizedStreamUrl) ? normalizedStreamUrl : String(nextEngineFsState?.playbackUrl || ""),
-          headers: playbackContext.requestHeaders
-        });
+        if (nextEngineFsState?.baseUrlKind !== "nuvio-relay") {
+          LastPlaybackStore.remember({
+            url: /^https?:\/\//i.test(normalizedStreamUrl) ? normalizedStreamUrl : String(nextEngineFsState?.playbackUrl || ""),
+            headers: playbackContext.requestHeaders
+          });
+        }
         const startPlayback = (url, context, options) => {
           if (this.hdrAwaitingStreamStartToken === awaitingStreamStartToken) {
             this.hdrAwaitingStreamStart = "starting";

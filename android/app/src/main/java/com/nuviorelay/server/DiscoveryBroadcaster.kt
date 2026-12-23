@@ -5,6 +5,7 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import com.nuviorelay.core.DiagnosticsCollector
+import com.nuviorelay.core.NetworkGuard
 import com.nuviorelay.core.RelayConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -16,7 +17,9 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.NetworkInterface
 import java.nio.charset.StandardCharsets
 
 class DiscoveryBroadcaster(
@@ -38,6 +41,12 @@ class DiscoveryBroadcaster(
         startUdpBeacon()
     }
 
+    fun updateDeviceName() {
+        val cfg = configProvider()
+        stopNsd()
+        startNsd(cfg)
+    }
+
     fun stop() {
         beaconJob?.cancel()
         beaconJob = null
@@ -53,10 +62,12 @@ class DiscoveryBroadcaster(
 
     private fun startNsd(cfg: RelayConfig) {
         try {
-            val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-            multicastLock = wifi?.createMulticastLock("NuvioRelayNsdLock")?.apply {
-                setReferenceCounted(false)
-                acquire()
+            if (multicastLock?.isHeld != true) {
+                val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                multicastLock = wifi?.createMulticastLock("NuvioRelayNsdLock")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
             }
         } catch (_: Exception) {
         }
@@ -116,7 +127,7 @@ class DiscoveryBroadcaster(
                 socket = DatagramSocket().apply {
                     broadcast = true
                 }
-                val broadcastAddr = InetAddress.getByName("255.255.255.255")
+                val limitedBroadcast = InetAddress.getByName("255.255.255.255")
                 while (isActive) {
                     val cfg = configProvider()
                     val payload = JSONObject().apply {
@@ -127,11 +138,17 @@ class DiscoveryBroadcaster(
                         put("protocolVersion", PROTOCOL_VERSION)
                     }.toString().toByteArray(StandardCharsets.UTF_8)
 
-                    try {
-                        val packet = DatagramPacket(payload, payload.size, broadcastAddr, UDP_BEACON_PORT)
-                        socket.send(packet)
-                    } catch (_: Exception) {
-                        // Ignore transient broadcast errors when Wi-Fi changes
+                    val targets = LinkedHashSet<InetAddress>()
+                    targets.addAll(enumerateDirectedBroadcasts())
+                    targets.add(limitedBroadcast)
+
+                    for (addr in targets) {
+                        try {
+                            val packet = DatagramPacket(payload, payload.size, addr, UDP_BEACON_PORT)
+                            socket.send(packet)
+                        } catch (_: Exception) {
+                            // Ignore transient broadcast errors when Wi-Fi changes
+                        }
                     }
                     delay(BEACON_INTERVAL_MS)
                 }
@@ -144,6 +161,26 @@ class DiscoveryBroadcaster(
                 }
             }
         }
+    }
+
+    private fun enumerateDirectedBroadcasts(): List<InetAddress> {
+        val results = mutableListOf<InetAddress>()
+        try {
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return emptyList()
+            for (iface in interfaces) {
+                if (!iface.isUp || iface.isLoopback || iface.isVirtual) continue
+                if (NetworkGuard.isExcludedInterface(iface.name)) continue
+                for (ifAddr in iface.interfaceAddresses) {
+                    val addr = ifAddr.address
+                    val bcast = ifAddr.broadcast
+                    if (addr is Inet4Address && !addr.isLoopbackAddress && bcast != null) {
+                        results.add(bcast)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return results
     }
 
     companion object {

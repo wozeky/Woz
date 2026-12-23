@@ -39,6 +39,9 @@ export function createStreamScreenMethods10() {
       if (TorrentSettingsStore.get().p2pEnabled) {
         return false;
       }
+      if (TizenStreamingServerResolver.isRelayActive?.()) {
+        return false;
+      }
       const resolveContext = {
         season: this.params?.season == null ? null : Number(this.params.season),
         episode: this.params?.episode == null ? null : Number(this.params.episode)

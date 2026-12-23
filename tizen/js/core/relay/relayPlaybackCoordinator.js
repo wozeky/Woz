@@ -1,5 +1,5 @@
 import { findReadyPairedPhone, getLastDiscovery } from "./relayDiscovery.js";
-import { dropTorrent, getStatus, pingPhone, prepareTorrent } from "./relayProtocol.js";
+import { buildBaseUrl, DEFAULT_RELAY_PORT, dropTorrent, getStatus, getTorrentStat, pingPhone, prepareTorrent } from "./relayProtocol.js";
 import { RelaySettingsStore } from "./relaySettingsStore.js";
 
 function normalizeInfoHash(value = "") {
@@ -212,6 +212,8 @@ export function createRelayPlaybackCoordinator() {
   let activeSession = null;
   let lastLanSpeedResult = null;
   let lastPhoneStatus = null;
+  let lastTorrentStat = null;
+  let lastPlaybackRisks = [];
 
   async function isPhoneHealthy(phone, { pingImpl = pingPhone, statusImpl = getStatus, fetchImpl } = {}) {
     if (!phone || !phone.lastIp) {
@@ -266,12 +268,109 @@ export function createRelayPlaybackCoordinator() {
       return lastLanSpeedResult ? { ...lastLanSpeedResult } : null;
     },
 
+    recordPlaybackRisks(risks) {
+      lastPlaybackRisks = Array.isArray(risks) ? risks.map((entry) => ({ ...entry })) : [];
+      return lastPlaybackRisks.map((entry) => ({ ...entry }));
+    },
+
+    getLastPlaybackRisks() {
+      return lastPlaybackRisks.map((entry) => ({ ...entry }));
+    },
+
     getLastPhoneStatus() {
       return lastPhoneStatus;
     },
 
+    getLastTorrentStat() {
+      return lastTorrentStat ? { ...lastTorrentStat } : null;
+    },
+
     getLastDiscovery() {
       return getLastDiscovery();
+    },
+
+    async getActiveTorrentStat({ timeoutMs = 3000, fetchImpl, getTorrentStatImpl = getTorrentStat } = {}) {
+      if (!activeSession?.phone || !activeSession?.infoHash) {
+        return null;
+      }
+      try {
+        const stat = await getTorrentStatImpl(activeSession.phone, activeSession.infoHash, { timeoutMs, fetchImpl });
+        if (!stat || typeof stat !== "object") {
+          return null;
+        }
+        const preloadedBytes = Number(stat.preloadedBytes ?? 0) || 0;
+        const preloadSize = Number(stat.preloadSize ?? stat.preloadSizeBytes ?? 0) || 0;
+        const mapped = {
+          downloadSpeed: Number(stat.downloadBps ?? 0) || 0,
+          uploadSpeed: Number(stat.uploadBps ?? 0) || 0,
+          peers: Number(stat.activePeers ?? 0) || 0,
+          seeds: Number(stat.connectedSeeders ?? 0) || 0,
+          downloaded: preloadedBytes,
+          streamProgress: preloadSize > 0 ? Math.min(1, preloadedBytes / preloadSize) : 0,
+          activePeers: Number(stat.activePeers ?? 0) || 0,
+          totalPeers: Number(stat.totalPeers ?? 0) || 0,
+          cacheUsedBytes: Number(stat.cacheUsedBytes ?? 0) || 0,
+          cacheCapacityBytes: Number(stat.cacheCapacityBytes ?? 0) || 0
+        };
+        lastTorrentStat = mapped;
+        return { ...mapped };
+      } catch (_) {
+        return null;
+      }
+    },
+
+    dropOnPageExit(infoHash = "", { fetchImpl, store = RelaySettingsStore, relayDeviceId = "" } = {}) {
+      const targetHash = normalizeInfoHash(infoHash || activeSession?.infoHash || "");
+      if (!targetHash) {
+        return false;
+      }
+      const settings = store && typeof store.get === "function" ? store.get() : null;
+      const phones = Array.isArray(settings?.pairedPhones) ? settings.pairedPhones : [];
+      const phone =
+        (activeSession?.phone &&
+        (!relayDeviceId || activeSession.phone.deviceId === relayDeviceId) &&
+        (!activeSession.infoHash || activeSession.infoHash === targetHash)
+          ? activeSession.phone
+          : null) ||
+        (relayDeviceId ? phones.find((entry) => entry.deviceId === relayDeviceId) : null) ||
+        activeSession?.phone ||
+        phones[0] ||
+        null;
+      if (!phone) {
+        return false;
+      }
+      let baseUrl = "";
+      try {
+        baseUrl = buildBaseUrl(phone.lastIp || phone.ip || "", phone.port ?? DEFAULT_RELAY_PORT);
+      } catch (_) {
+        return false;
+      }
+      const headers = { "Content-Type": "application/json" };
+      const token = String(phone.token || "").trim();
+      if (token) {
+        headers["X-Nuvio-Token"] = token;
+      }
+      const url = `${baseUrl}/api/v1/torrents/drop`;
+      const fetchOptions = {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ hash: targetHash }),
+        keepalive: true
+      };
+      try {
+        const promise =
+          typeof fetchImpl === "function"
+            ? fetchImpl(url, fetchOptions)
+            : typeof globalThis.fetch === "function"
+              ? globalThis.fetch(url, fetchOptions)
+              : null;
+        if (promise && typeof promise.catch === "function") {
+          promise.catch(() => null);
+        }
+        return Boolean(promise);
+      } catch (_) {
+        return false;
+      }
     },
 
     async resolveTorrentStream(stream = {}, context = {}, deps = {}) {

@@ -2,6 +2,9 @@
 <resources>
     <string name="app_name">Nuvio Relay</string>
     <string name="tile_label">Nuvio Relay</string>
+    <string name="tile_state_running">Çalışıyor</string>
+    <string name="tile_state_starting">Başlatılıyor…</string>
+    <string name="tile_state_off">Kapalı</string>
     <string name="notif_channel_name">Relay Servisi</string>
     <string name="notif_channel_desc">Nuvio Relay yerel Wi-Fi üzerinde çalışırken canlı durumu ve kontrolleri gösterir.</string>
     <string name="notif_title_running">Nuvio Relay çalışıyor</string>
@@ -22,12 +25,14 @@
     <string name="status_error">HATA</string>
     <string name="btn_start_relay">Relay Başlat</string>
     <string name="btn_stop_relay">Relay Durdur</string>
+    <string name="btn_save">Kaydet</string>
     <string name="label_lan_address">LAN Adresi</string>
     <string name="label_no_lan">Özel Wi-Fi/Ethernet IP yok</string>
     <string name="label_mobile_data_warning">Mobil veri aktif — İnternet paketini korumak için Relay engellendi.</string>
     <string name="label_download">İndirme</string>
     <string name="label_upload">Yükleme</string>
     <string name="label_peers_seeds">Seed / Eş</string>
+    <string name="label_total_peers">Toplam: %1$d</string>
     <string name="label_cache_fill">RAM Önbellek</string>
     <string name="label_temperature">Batarya Sıcaklığı</string>
     <string name="label_active_streams">Aktif Akış</string>
@@ -38,6 +43,7 @@
     <string name="label_idle_remaining">Boşta kapanma: %1$s</string>
     <string name="label_uptime">Çalışma Süresi</string>
     <string name="label_device_name">Cihaz Adı</string>
+    <string name="msg_device_name_saved">Cihaz adı güncellendi</string>
     <string name="label_language">Dil</string>
     <string name="lang_system">Sistem</string>
     <string name="lang_en">English</string>
@@ -96,6 +102,7 @@
     <string name="section_paired_tvs">Eşleşmiş TV\'ler</string>
     <string name="no_paired_tvs">Henüz eşleşmiş TV yok.</string>
     <string name="btn_revoke">Kaldır</string>
+    <string name="label_fingerprint">FP: %1$s</string>
     <string name="label_paired_at">Eşleşme: %1$s</string>
     <string name="label_last_seen">Son görülme: %1$s</string>
     <string name="label_device_id">Telefon Kimliği: %1$s</string>
@@ -110,6 +117,8 @@
     <string name="btn_app_settings">Uygulama Ayarları</string>
     <string name="section_system_stats">Sistem Özeti</string>
     <string name="label_ram_usage">Uygulama / Sistem RAM</string>
+    <string name="label_ram_free">%1$d/%2$d MB boş</string>
+    <string name="label_sdk_version">SDK %1$d</string>
     <string name="label_engine_restarts">Motor Yeniden Başlatma</string>
     <string name="section_live_logs">Canlı Kayıtlar (Gizli Bilgiler Maskeli)</string>
     <string name="btn_export_txt">TXT Dışa Aktar</string>

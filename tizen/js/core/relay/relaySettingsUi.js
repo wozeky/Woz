@@ -130,8 +130,9 @@ export function renderNuvioRelaySettingsMarkup(model, { t, escapeHtml }) {
 
 export function registerNuvioRelaySettingsActions(context) {
   const settingsScreen = context || this;
+  const isMounted = () => settingsScreen.isMounted !== false;
   const rerender = (options = { refreshModel: false }) => {
-    if (settingsScreen.isMounted === false) {
+    if (!isMounted()) {
       return;
     }
     if (typeof settingsScreen.render === "function") {
@@ -152,7 +153,6 @@ export function registerNuvioRelaySettingsActions(context) {
       returnFocusKey: "playback:relayEngineMode",
       onSelect: (option) => {
         RelaySettingsStore.set({ engineMode: option.id });
-        rerender();
       }
     });
   });
@@ -160,25 +160,21 @@ export function registerNuvioRelaySettingsActions(context) {
   settingsScreen.actionMap.set("playback:relayAllowEngineFsFallback", () => {
     const current = RelaySettingsStore.get();
     RelaySettingsStore.set({ allowEngineFsFallback: !current.allowEngineFsFallback });
-    rerender();
   });
 
   settingsScreen.actionMap.set("playback:relayAutoFailover", () => {
     const current = RelaySettingsStore.get();
     RelaySettingsStore.set({ autoFailoverEnabled: !current.autoFailoverEnabled });
-    rerender();
   });
 
   settingsScreen.actionMap.set("playback:relayAutoCompatibleAudio", () => {
     const current = RelaySettingsStore.get();
     RelaySettingsStore.set({ autoSelectCompatibleAudio: !current.autoSelectCompatibleAudio });
-    rerender();
   });
 
   settingsScreen.actionMap.set("playback:relayCodecWarnings", () => {
     const current = RelaySettingsStore.get();
     RelaySettingsStore.set({ codecWarningsEnabled: !current.codecWarningsEnabled });
-    rerender();
   });
 
   const completePairing = (phone, pairingResult) => {
@@ -190,6 +186,9 @@ export function registerNuvioRelaySettingsActions(context) {
       token: pairingResult.token,
       lastSeenAt: Date.now()
     });
+    if (!isMounted()) {
+      return;
+    }
     settingsScreen.openOptionDialog({
       title: "Phone Paired",
       message: `Paired with ${pairingResult.deviceName || phone.name} (${phone.ip || phone.lastIp}).`,
@@ -201,42 +200,89 @@ export function registerNuvioRelaySettingsActions(context) {
     rerender();
   };
 
-  const startApprovalPolling = async (phone, requestId) => {
-    const maxPolls = 30;
-    for (let attempt = 0; attempt < maxPolls; attempt += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 2000));
+  const startApprovalPolling = (phone, requestId) => {
+    const abortController = typeof globalThis.AbortController === "function" ? new globalThis.AbortController() : null;
+    let cancelled = false;
+    const cancelPolling = () => {
+      cancelled = true;
       try {
-        const status = await pollPairingStatus(phone.ip, phone.port, requestId);
-        if (status?.status === "approved" && status?.token) {
-          completePairing(phone, status);
-          return;
-        }
-        if (status?.status === "rejected" || status?.status === "expired") {
-          settingsScreen.openOptionDialog({
-            title: "Pairing Not Completed",
-            message: `Phone reported status: ${status.status}.`,
-            options: [{ id: "ok", label: "Close" }],
-            selectedId: "ok",
-            returnFocusKey: "playback:relayScanAndPair",
-            onSelect: () => true
-          });
-          rerender();
-          return;
-        }
+        abortController?.abort();
       } catch (_) {}
+    };
+
+    if (!isMounted()) {
+      return cancelPolling;
     }
+
     settingsScreen.openOptionDialog({
-      title: "Pairing Timed Out",
-      message: "Approval was not received on the phone in time.",
-      options: [{ id: "ok", label: "Close" }],
-      selectedId: "ok",
+      title: "Approve on Phone",
+      message: `Tap Approve on ${phone.name} to finish pairing.`,
+      options: [{ id: "cancel", label: "Cancel" }],
+      selectedId: "cancel",
       returnFocusKey: "playback:relayScanAndPair",
-      onSelect: () => true
+      onClose: () => cancelPolling(),
+      onSelect: () => {
+        cancelPolling();
+        return true;
+      }
     });
-    rerender();
+
+    void (async () => {
+      const maxPolls = 30;
+      for (let attempt = 0; attempt < maxPolls; attempt += 1) {
+        if (cancelled || !isMounted()) {
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        if (cancelled || !isMounted()) {
+          return;
+        }
+        try {
+          const status = await pollPairingStatus(phone.ip, phone.port, requestId, {
+            signal: abortController?.signal || null
+          });
+          if (cancelled || !isMounted()) {
+            return;
+          }
+          if (status?.status === "approved" && status?.token) {
+            completePairing(phone, status);
+            return;
+          }
+          if (status?.status === "rejected" || status?.status === "expired") {
+            settingsScreen.openOptionDialog({
+              title: "Pairing Not Completed",
+              message: `Phone reported status: ${status.status}.`,
+              options: [{ id: "ok", label: "Close" }],
+              selectedId: "ok",
+              returnFocusKey: "playback:relayScanAndPair",
+              onSelect: () => true
+            });
+            rerender();
+            return;
+          }
+        } catch (_) {}
+      }
+      if (cancelled || !isMounted()) {
+        return;
+      }
+      settingsScreen.openOptionDialog({
+        title: "Pairing Timed Out",
+        message: "Approval was not received on the phone in time.",
+        options: [{ id: "ok", label: "Close" }],
+        selectedId: "ok",
+        returnFocusKey: "playback:relayScanAndPair",
+        onSelect: () => true
+      });
+      rerender();
+    })();
+
+    return cancelPolling;
   };
 
   const beginPairingFlow = (phone) => {
+    if (!isMounted()) {
+      return;
+    }
     const currentSettings = RelaySettingsStore.get();
     settingsScreen.openOptionDialog({
       title: `Pair with ${phone.name}`,
@@ -261,21 +307,15 @@ export function registerNuvioRelaySettingsActions(context) {
                   tvName: currentSettings.tvName,
                   pin: String(pinValue || "").trim()
                 });
+                if (!isMounted()) {
+                  return false;
+                }
                 if (res?.token) {
                   completePairing(phone, res);
                   return false;
                 }
                 if (res?.requestId) {
-                  settingsScreen.openOptionDialog({
-                    title: "Approve on Phone",
-                    message: `Tap Approve on ${phone.name} to finish pairing.`,
-                    options: [{ id: "ok", label: "Waiting..." }],
-                    selectedId: "ok",
-                    returnFocusKey: "playback:relayScanAndPair",
-                    onSelect: () => true
-                  });
-                  rerender();
-                  void startApprovalPolling(phone, res.requestId);
+                  startApprovalPolling(phone, res.requestId);
                   return false;
                 }
                 if (settingsScreen.textDialog) {
@@ -288,34 +328,58 @@ export function registerNuvioRelaySettingsActions(context) {
                   settingsScreen.textDialog.statusKind = "error";
                 }
               }
-              rerender();
               return false;
             }
           });
-          rerender();
           return false;
         }
+
+        let cancelled = false;
+        const cancelRequest = () => {
+          cancelled = true;
+        };
+        settingsScreen.openOptionDialog({
+          title: "Requesting Approval…",
+          message: `Sending pairing request to ${phone.name} (${phone.ip}:${phone.port}).`,
+          options: [{ id: "cancel", label: "Cancel" }],
+          selectedId: "cancel",
+          returnFocusKey: "playback:relayScanAndPair",
+          onClose: () => cancelRequest(),
+          onSelect: () => {
+            cancelRequest();
+            return true;
+          }
+        });
+
         void requestPairing(phone.ip, phone.port, {
           tvId: currentSettings.tvId,
           tvName: currentSettings.tvName
         })
           .then((res) => {
+            if (cancelled || !isMounted()) {
+              return;
+            }
             if (res?.token) {
               completePairing(phone, res);
             } else if (res?.requestId) {
+              startApprovalPolling(phone, res.requestId);
+              rerender();
+            } else {
               settingsScreen.openOptionDialog({
-                title: "Approve on Phone",
-                message: `Tap Approve on ${phone.name} to finish pairing.`,
-                options: [{ id: "ok", label: "Waiting..." }],
+                title: "Pairing Failed",
+                message: "Phone did not return a pairing token or approval request.",
+                options: [{ id: "ok", label: "Close" }],
                 selectedId: "ok",
                 returnFocusKey: "playback:relayScanAndPair",
                 onSelect: () => true
               });
               rerender();
-              void startApprovalPolling(phone, res.requestId);
             }
           })
           .catch((error) => {
+            if (cancelled || !isMounted()) {
+              return;
+            }
             settingsScreen.openOptionDialog({
               title: "Pairing Failed",
               message: error?.message || "Could not reach phone.",
@@ -326,13 +390,15 @@ export function registerNuvioRelaySettingsActions(context) {
             });
             rerender();
           });
-        return true;
+        return false;
       }
     });
-    rerender();
   };
 
   const openManualIpDialog = () => {
+    if (!isMounted()) {
+      return;
+    }
     const currentSettings = RelaySettingsStore.get();
     const defaultPrefix = currentSettings.lastSubnetPrefix || "192.168.1";
     const lastPhoneIp = currentSettings.pairedPhones?.[0]?.lastIp || "";
@@ -341,26 +407,66 @@ export function registerNuvioRelaySettingsActions(context) {
       subtitle: "Shown on Nuvio Relay Dashboard (e.g. 192.168.1.45)",
       value: lastPhoneIp,
       placeholder: `${defaultPrefix}.100`,
+      inputType: "url",
       returnFocusKey: "playback:relayScanAndPair",
       onSubmit: async (rawIp) => {
         const cleaned = String(rawIp || "")
-          .replace(/[\s\u200B-\u200D\uFEFF\u00A0]/g, "")
+          .replace(/[^\x21-\x7E]/g, "")
           .replace(/,/g, ".")
           .replace(/^https?:\/\//i, "")
-          .replace(/\/.*$/, "")
+          .replace(/[/?#].*$/, "")
           .replace(/[^0-9a-zA-Z.:-]/g, "");
-        const [host, portPart] = cleaned.split(":");
-        const port = Number(portPart) > 0 ? Number(portPart) : DEFAULT_RELAY_PORT;
-        if (!host || !/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) {
+        const colonParts = cleaned.split(":");
+        if (colonParts.length > 2) {
           if (settingsScreen.textDialog) {
-            settingsScreen.textDialog.statusMessage = `Invalid IPv4: "${host || ""}" (example: ${defaultPrefix}.128)`;
+            settingsScreen.textDialog.statusMessage = `Invalid host:port: "${cleaned}" (example: ${defaultPrefix}.128)`;
             settingsScreen.textDialog.statusKind = "error";
           }
-          rerender();
           return false;
+        }
+        const host = colonParts[0] || "";
+        const portPart = colonParts.length === 2 ? colonParts[1] : "";
+        const octets = host.split(".");
+        const isValidIpv4 =
+          octets.length === 4 &&
+          octets.every((octet) => {
+            if (!/^\d{1,3}$/.test(octet)) {
+              return false;
+            }
+            const num = Number(octet);
+            return Number.isInteger(num) && num >= 0 && num <= 255;
+          });
+        if (!isValidIpv4) {
+          if (settingsScreen.textDialog) {
+            settingsScreen.textDialog.statusMessage = `Invalid IPv4: "${host}" (example: ${defaultPrefix}.128)`;
+            settingsScreen.textDialog.statusKind = "error";
+          }
+          return false;
+        }
+        let port = DEFAULT_RELAY_PORT;
+        if (portPart !== "") {
+          if (!/^\d{1,5}$/.test(portPart)) {
+            if (settingsScreen.textDialog) {
+              settingsScreen.textDialog.statusMessage = `Invalid port: "${portPart}" (must be 1-65535)`;
+              settingsScreen.textDialog.statusKind = "error";
+            }
+            return false;
+          }
+          const parsedPort = Number(portPart);
+          if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+            if (settingsScreen.textDialog) {
+              settingsScreen.textDialog.statusMessage = `Invalid port: ${portPart} (must be 1-65535)`;
+              settingsScreen.textDialog.statusKind = "error";
+            }
+            return false;
+          }
+          port = parsedPort;
         }
         try {
           const ping = await pingPhone(host, port, { timeoutMs: 2500 });
+          if (!isMounted()) {
+            return false;
+          }
           const phone = {
             deviceId: String(ping.deviceId || host),
             name: String(ping.deviceName || ping.name || "Android Phone").trim(),
@@ -377,15 +483,16 @@ export function registerNuvioRelaySettingsActions(context) {
               error?.message || `Could not reach Nuvio Relay at ${host}:${port}.`;
             settingsScreen.textDialog.statusKind = "error";
           }
-          rerender();
           return false;
         }
       }
     });
-    rerender();
   };
 
   const startLanScan = () => {
+    if (!isMounted()) {
+      return;
+    }
     const scanAbortController = typeof globalThis.AbortController === "function" ? new globalThis.AbortController() : null;
     let cancelled = false;
     const cancelScan = () => {
@@ -414,28 +521,33 @@ export function registerNuvioRelaySettingsActions(context) {
         return true;
       }
     });
-    rerender();
 
-    let lastProgressRenderAt = 0;
+    let lastProgressUpdateAt = 0;
     void discoverAllLanPhones({
       signal: scanAbortController?.signal || null,
       onProgress: ({ scanned, total, foundCount, subnetPrefix }) => {
-        if (cancelled) {
+        if (cancelled || !isMounted()) {
           return;
         }
         const now = Date.now();
-        if (now - lastProgressRenderAt < 650 && scanned < total) {
+        if (now - lastProgressUpdateAt < 350 && scanned < total) {
           return;
         }
-        lastProgressRenderAt = now;
+        lastProgressUpdateAt = now;
         if (settingsScreen.optionDialog && settingsScreen.optionDialog.title === "Scanning LAN…") {
-          settingsScreen.optionDialog.message = `Subnet ${subnetPrefix}.x · ${scanned}/${total} checked · ${foundCount} found`;
-          rerender();
+          const messageText = `Subnet ${subnetPrefix}.x · ${scanned}/${total} checked · ${foundCount} found`;
+          settingsScreen.optionDialog.message = messageText;
+          const messageEl = settingsScreen.container?.querySelector?.(
+            "[data-option-dialog-role='message'], .settings-option-dialog-message"
+          );
+          if (messageEl) {
+            messageEl.textContent = messageText;
+          }
         }
       }
     })
       .then((phones) => {
-        if (cancelled) {
+        if (cancelled || !isMounted()) {
           return;
         }
         if (!phones.length) {
@@ -492,7 +604,7 @@ export function registerNuvioRelaySettingsActions(context) {
         rerender();
       })
       .catch((error) => {
-        if (cancelled) {
+        if (cancelled || !isMounted()) {
           return;
         }
         settingsScreen.openOptionDialog({
@@ -544,25 +656,42 @@ export function registerNuvioRelaySettingsActions(context) {
           } else if (option.id === "priority-2") {
             RelaySettingsStore.setPhonePriority(phone.deviceId, 2);
           }
-          rerender();
         }
       });
     });
   });
 
   settingsScreen.actionMap.set("playback:relayLanSpeedTest", () => {
+    if (!isMounted()) {
+      return;
+    }
+    const testAbortController = typeof globalThis.AbortController === "function" ? new globalThis.AbortController() : null;
+    let cancelled = false;
+    const cancelTest = () => {
+      cancelled = true;
+      try {
+        testAbortController?.abort();
+      } catch (_) {}
+    };
+
     settingsScreen.openOptionDialog({
       title: "Running LAN Speed Test…",
       message: "Finding paired phone and measuring Phone ↔ TV throughput.",
       options: [{ id: "close", label: "Close" }],
       selectedId: "close",
       returnFocusKey: "playback:relayLanSpeedTest",
-      onSelect: () => true
+      onClose: () => cancelTest(),
+      onSelect: () => {
+        cancelTest();
+        return true;
+      }
     });
-    rerender();
 
     void findReadyPairedPhone()
       .then(async (discovery) => {
+        if (cancelled || !isMounted()) {
+          return;
+        }
         const phone = discovery?.selected;
         if (!phone) {
           const saved = RelaySettingsStore.get().pairedPhones || [];
@@ -580,7 +709,10 @@ export function registerNuvioRelaySettingsActions(context) {
           rerender();
           return;
         }
-        const result = await runLanSpeedTest(phone);
+        const result = await runLanSpeedTest(phone, { signal: testAbortController?.signal || null });
+        if (cancelled || !isMounted()) {
+          return;
+        }
         RelayPlaybackCoordinator.recordLanSpeedResult(result);
         settingsScreen.openOptionDialog({
           title: "LAN Speed Test Complete",
@@ -593,6 +725,9 @@ export function registerNuvioRelaySettingsActions(context) {
         rerender();
       })
       .catch((error) => {
+        if (cancelled || !isMounted()) {
+          return;
+        }
         settingsScreen.openOptionDialog({
           title: "Speed Test Failed",
           message: error?.message || "Could not complete LAN speed test.",
@@ -606,12 +741,16 @@ export function registerNuvioRelaySettingsActions(context) {
   });
 
   settingsScreen.actionMap.set("playback:relayDiagnostics", () => {
+    const storedRisks =
+      typeof RelayPlaybackCoordinator.getLastPlaybackRisks === "function"
+        ? RelayPlaybackCoordinator.getLastPlaybackRisks()
+        : [];
     const report = buildDiagnosticReport({
       activeSession: RelayPlaybackCoordinator.getActiveSession(),
       lastDiscovery: getLastDiscovery(),
       lastPhoneStatus: RelayPlaybackCoordinator.getLastPhoneStatus(),
       lastLanTest: RelayPlaybackCoordinator.getLastLanSpeedResult(),
-      risks: settingsScreen.relayRiskWarnings || [],
+      risks: storedRisks.length ? storedRisks : settingsScreen.relayRiskWarnings || [],
       store: RelaySettingsStore
     });
     settingsScreen.openOptionDialog({

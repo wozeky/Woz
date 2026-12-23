@@ -247,3 +247,86 @@ test("relative /stream/... URLs resolve to absolute http:// phone URLs", async (
   assert.equal(coordinator.getActiveSession().playbackUrl, res.stream.url);
   assert.equal(coordinator.getActiveSession().streamToken, "ephemeral123");
 });
+
+test("getActiveTorrentStat maps Relay stats to EngineFS shape and clamps streamProgress", async () => {
+  const coordinator = createRelayPlaybackCoordinator();
+  const store = makeStore();
+  await coordinator.resolveTorrentStream(
+    { infoHash: SAMPLE_HASH, fileIdx: 0 },
+    {},
+    {
+      store,
+      findReadyPairedPhone: async () => ({ selected: store.get().pairedPhones[0] }),
+      prepareTorrent: async (phone) => ({ streamUrl: `http://${phone.lastIp}:8765/stream/tok/movie.mkv`, fileIdx: 0 })
+    }
+  );
+
+  const mapped = await coordinator.getActiveTorrentStat({
+    getTorrentStatImpl: async (phone, hash) => {
+      assert.equal(phone.deviceId, "p1");
+      assert.equal(hash, SAMPLE_HASH);
+      return {
+        downloadBps: 5000000,
+        uploadBps: 120000,
+        activePeers: 9,
+        connectedSeeders: 4,
+        preloadedBytes: 12000000,
+        preloadSize: 8000000,
+        totalPeers: 24,
+        cacheUsedBytes: 50000000,
+        cacheCapacityBytes: 200000000
+      };
+    }
+  });
+  assert.deepEqual(mapped, {
+    downloadSpeed: 5000000,
+    uploadSpeed: 120000,
+    peers: 9,
+    seeds: 4,
+    downloaded: 12000000,
+    streamProgress: 1,
+    activePeers: 9,
+    totalPeers: 24,
+    cacheUsedBytes: 50000000,
+    cacheCapacityBytes: 200000000
+  });
+  assert.deepEqual(coordinator.getLastTorrentStat(), mapped);
+});
+
+test("dropOnPageExit sends authenticated keepalive POST and recordPlaybackRisks stores copy", async () => {
+  const coordinator = createRelayPlaybackCoordinator();
+  const store = makeStore();
+  await coordinator.resolveTorrentStream(
+    { infoHash: SAMPLE_HASH, fileIdx: 0 },
+    {},
+    {
+      store,
+      findReadyPairedPhone: async () => ({ selected: store.get().pairedPhones[0] }),
+      prepareTorrent: async (phone) => ({ streamUrl: `http://${phone.lastIp}:8765/stream/tok/movie.mkv`, fileIdx: 0 })
+    }
+  );
+
+  const calls = [];
+  const sent = coordinator.dropOnPageExit(SAMPLE_HASH, {
+    store,
+    fetchImpl: async (url, options) => {
+      calls.push({ url, options });
+      return { ok: true };
+    }
+  });
+  assert.equal(sent, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "http://192.168.1.10:8765/api/v1/torrents/drop");
+  assert.equal(calls[0].options.method, "POST");
+  assert.equal(calls[0].options.keepalive, true);
+  assert.equal(calls[0].options.headers["X-Nuvio-Token"], "tok-1");
+  assert.equal(calls[0].options.headers["Content-Type"], "application/json");
+  assert.deepEqual(JSON.parse(calls[0].options.body), { hash: SAMPLE_HASH });
+
+  const inputRisks = [{ category: "CODEC_AUDIO_UNSUPPORTED", severity: "warning", title: "TrueHD" }];
+  coordinator.recordPlaybackRisks(inputRisks);
+  inputRisks.push({ category: "EXTRA" });
+  assert.deepEqual(coordinator.getLastPlaybackRisks(), [
+    { category: "CODEC_AUDIO_UNSUPPORTED", severity: "warning", title: "TrueHD" }
+  ]);
+});

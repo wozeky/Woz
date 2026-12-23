@@ -55,6 +55,18 @@ class TorrServerClient(
         }
     }
 
+    fun getSettings(): JSONObject? {
+        val payload = JSONObject().put("action", "get")
+        val resp = postJson("/settings", payload) ?: return null
+        if (resp.code !in 200..299 || resp.body.isBlank()) return null
+        return try {
+            val obj = JSONObject(resp.body)
+            obj.optJSONObject("sets") ?: obj
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun updateSettings(settingsPayload: JSONObject): Boolean {
         val resp = postJson("/settings", settingsPayload) ?: return false
         return resp.code in 200..299
@@ -75,7 +87,11 @@ class TorrServerClient(
         }
         val resp = postJson("/torrents", payload, readTimeoutMs = 30_000) ?: return null
         if (resp.code !in 200..299 || resp.body.isBlank()) return null
-        return parseTorrentStat(JSONObject(resp.body))
+        return try {
+            parseTorrentStat(JSONObject(resp.body))
+        } catch (_: Exception) {
+            null
+        }
     }
 
     fun getTorrentStat(hash: String): TorrentStat? {
@@ -85,7 +101,11 @@ class TorrServerClient(
         }
         val resp = postJson("/torrents", payload) ?: return null
         if (resp.code !in 200..299 || resp.body.isBlank()) return null
-        return parseTorrentStat(JSONObject(resp.body))
+        return try {
+            parseTorrentStat(JSONObject(resp.body))
+        } catch (_: Exception) {
+            null
+        }
     }
 
     fun dropTorrent(hash: String): Boolean {
@@ -251,12 +271,17 @@ class TorrServerClient(
             files: List<TorrentFileInfo>,
             requestedIdx: Int? = null,
             season: Int? = null,
-            episode: Int? = null
+            episode: Int? = null,
+            isOneBased: Boolean = false
         ): TorrentFileInfo? {
             if (files.isEmpty()) return null
             if (requestedIdx != null && requestedIdx >= 0) {
-                files.firstOrNull { it.id == requestedIdx }?.let { return it }
-                if (requestedIdx in files.indices) return files[requestedIdx]
+                if (isOneBased) {
+                    files.firstOrNull { it.id == requestedIdx }?.let { return it }
+                } else {
+                    (files.getOrNull(requestedIdx) ?: files.firstOrNull { it.id == requestedIdx + 1 })
+                        ?.let { return it }
+                }
             }
             val videoFiles = files.filter { f ->
                 val ext = f.path.substringAfterLast('.', "").lowercase()

@@ -92,12 +92,14 @@ export function createSettingsScreenMethods03() {
       const field = this.container?.querySelector?.("[data-text-dialog-role='field']");
       if (field && !field.__settingsTextDialogBound) {
         field.__settingsTextDialogBound = true;
-        field.addEventListener("input", (event) => {
+        const syncDraft = (event) => {
           if (this.textDialog) {
             this.textDialog.draft = String(event.target?.value ?? "");
             this.textDialog.statusMessage = "";
           }
-        });
+        };
+        field.addEventListener("input", syncDraft);
+        field.addEventListener("change", syncDraft);
       }
     },
     async submitTextDialog() {
@@ -106,6 +108,7 @@ export function createSettingsScreenMethods03() {
       }
       const field = this.container?.querySelector?.("[data-text-dialog-role='field']");
       const value = String(field?.value ?? this.textDialog.draft ?? "");
+      this.textDialog.draft = value;
       const submit = this.textDialog.onSubmit;
       const returnFocusKey = this.textDialog.returnFocusKey;
       if (typeof submit === "function") {

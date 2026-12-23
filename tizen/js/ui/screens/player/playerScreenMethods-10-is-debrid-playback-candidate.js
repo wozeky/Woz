@@ -124,6 +124,8 @@ export function createPlayerScreenMethods10() {
             target.kind === "tizen-streaming-server"
               ? await TizenStreamingServerResolver.remove(target.infoHash, {
                   baseUrl: target.baseUrl,
+                  baseUrlKind: target.baseUrlKind || "",
+                  relayDeviceId: target.relayDeviceId || "",
                   timeoutMs: 2500
                 })
               : await WebOsEngineFsResolver.remove(target.infoHash, { timeoutMs: 2500 });

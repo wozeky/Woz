@@ -741,6 +741,19 @@ export function registerPlaybackActionsPart02(model) {
                 subtitle: t("essential_audio_language_subtitle", {}, "Choose your preferred audio language."),
                 value: labelForPlaybackLanguage(model.player.preferredAudioLanguage)
               })}
-            </div></div>`;
+            </div></div>${
+              internals.Platform?.isTizen?.() && typeof internals.renderNuvioRelaySettingsMarkup === "function"
+                ? `
+            <div class="settings-group-heading"><div class="settings-group-title">${escapeHtml(
+              t("settings_relay_section_title", {}, "Nuvio Relay")
+            )}</div></div>
+            <div class="settings-group-card"><div class="settings-stack">
+              ${internals.renderNuvioRelaySettingsMarkup.call(this, model, {
+                t,
+                escapeHtml
+              })}
+            </div></div>`
+                : ""
+            }`;
   }
 }

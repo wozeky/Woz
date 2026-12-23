@@ -2,6 +2,9 @@
 <resources>
     <string name="app_name">Nuvio Relay</string>
     <string name="tile_label">Nuvio Relay</string>
+    <string name="tile_state_running">Running</string>
+    <string name="tile_state_starting">Starting…</string>
+    <string name="tile_state_off">Off</string>
     <string name="notif_channel_name">Relay Service</string>
     <string name="notif_channel_desc">Shows live status and controls while Nuvio Relay is running on your local Wi-Fi.</string>
     <string name="notif_title_running">Nuvio Relay is running</string>
@@ -22,12 +25,14 @@
     <string name="status_error">ERROR</string>
     <string name="btn_start_relay">Start Relay</string>
     <string name="btn_stop_relay">Stop Relay</string>
+    <string name="btn_save">Save</string>
     <string name="label_lan_address">LAN Address</string>
     <string name="label_no_lan">No private Wi-Fi/Ethernet IP</string>
     <string name="label_mobile_data_warning">Mobile data active — Relay blocked to protect your data plan.</string>
     <string name="label_download">Download</string>
     <string name="label_upload">Upload</string>
     <string name="label_peers_seeds">Seeds / Peers</string>
+    <string name="label_total_peers">Total: %1$d</string>
     <string name="label_cache_fill">RAM Cache</string>
     <string name="label_temperature">Battery Temp</string>
     <string name="label_active_streams">Active Streams</string>
@@ -38,6 +43,7 @@
     <string name="label_idle_remaining">Idle shutdown in %1$s</string>
     <string name="label_uptime">Uptime</string>
     <string name="label_device_name">Device Name</string>
+    <string name="msg_device_name_saved">Device name updated</string>
     <string name="label_language">Language</string>
     <string name="lang_system">System</string>
     <string name="lang_en">English</string>
@@ -96,6 +102,7 @@
     <string name="section_paired_tvs">Paired TVs</string>
     <string name="no_paired_tvs">No paired TVs yet.</string>
     <string name="btn_revoke">Revoke</string>
+    <string name="label_fingerprint">FP: %1$s</string>
     <string name="label_paired_at">Paired: %1$s</string>
     <string name="label_last_seen">Last seen: %1$s</string>
     <string name="label_device_id">Phone ID: %1$s</string>
@@ -110,6 +117,8 @@
     <string name="btn_app_settings">App Settings</string>
     <string name="section_system_stats">System Snapshot</string>
     <string name="label_ram_usage">App / System RAM</string>
+    <string name="label_ram_free">%1$d/%2$d MB free</string>
+    <string name="label_sdk_version">SDK %1$d</string>
     <string name="label_engine_restarts">Engine Restarts</string>
     <string name="section_live_logs">Live Logs (Secrets Redacted)</string>
     <string name="btn_export_txt">Export TXT</string>

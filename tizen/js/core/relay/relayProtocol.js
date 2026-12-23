@@ -16,34 +16,108 @@ export function redactRelaySecret(value, secret = "") {
     .replace(/(authorization["']?\s*[:=]\s*["']?(?:bearer\s+)?)[^\s"',;}\]]+/gi, "$1[REDACTED]");
 }
 
-function sanitizeHost(value) {
+function stripInvisibleChars(value) {
   return String(value || "")
-    .replace(/[\s\u200B-\u200D\uFEFF\u00A0]/g, "")
+    .replace(/[^\x21-\x7E]/g, "")
     .replace(/,/g, ".")
+    .trim();
+}
+
+function sanitizeHost(value) {
+  return stripInvisibleChars(value)
     .replace(/[^a-zA-Z0-9.:[\]-]/g, "")
     .trim();
 }
 
-function buildBaseUrl(ip, port = DEFAULT_RELAY_PORT) {
-  let host = String(ip || "")
-    .replace(/[\s\u200B-\u200D\uFEFF\u00A0]/g, "")
-    .trim();
-  const normalizedPort = Number.isInteger(Number(port)) && Number(port) > 0 ? Number(port) : DEFAULT_RELAY_PORT;
-  if (!host) {
+function parseValidatedPort(rawPort, contextLabel = "port") {
+  const str = String(rawPort ?? "").trim();
+  if (!/^\d{1,5}$/.test(str)) {
+    throw new Error(`Invalid relay ${contextLabel}: "${str}"`);
+  }
+  const num = Number(str);
+  if (!Number.isInteger(num) || num < 1 || num > 65535) {
+    throw new Error(`Invalid relay ${contextLabel}: ${str} (must be 1-65535)`);
+  }
+  return num;
+}
+
+export function buildBaseUrl(ip, port = DEFAULT_RELAY_PORT) {
+  const cleaned = stripInvisibleChars(ip);
+  if (!cleaned) {
     throw new Error("Missing relay phone IP address");
   }
-  if (/^https?:\/\//i.test(host)) {
-    return host.replace(/\/+$/, "");
+
+  let scheme = "http";
+  let remainder = cleaned;
+  const schemeMatch = cleaned.match(/^(https?):\/\/(.*)$/i);
+  if (schemeMatch) {
+    scheme = schemeMatch[1].toLowerCase();
+    remainder = schemeMatch[2];
   }
-  host = sanitizeHost(host);
+
+  // Strip any path, query, or hash suffix after the authority.
+  const authority = remainder.split(/[/?#]/)[0];
+  if (!authority) {
+    throw new Error("Invalid relay phone IP address");
+  }
+
+  let host = "";
+  let resolvedPort = null;
+
+  if (authority.startsWith("[")) {
+    const closeBracket = authority.indexOf("]");
+    if (closeBracket === -1) {
+      throw new Error("Invalid relay phone IPv6 address");
+    }
+    host = sanitizeHost(authority.slice(0, closeBracket + 1));
+    const afterBracket = authority.slice(closeBracket + 1);
+    if (afterBracket) {
+      if (!afterBracket.startsWith(":")) {
+        throw new Error("Invalid relay phone IPv6 address");
+      }
+      const explicitPort = afterBracket.slice(1);
+      if (explicitPort) {
+        resolvedPort = parseValidatedPort(explicitPort, "port");
+      }
+    }
+  } else {
+    const sanitizedAuthority = sanitizeHost(authority);
+    const colonParts = sanitizedAuthority.split(":");
+    if (colonParts.length > 2) {
+      throw new Error("Invalid relay phone host/port format");
+    }
+    host = colonParts[0];
+    if (colonParts.length === 2 && colonParts[1] !== "") {
+      resolvedPort = parseValidatedPort(colonParts[1], "port");
+    }
+  }
+
   if (!host) {
     throw new Error("Invalid relay phone IP address");
   }
-  return `http://${host}:${normalizedPort}`;
+
+  if (resolvedPort === null) {
+    if (port === undefined || port === null || port === "") {
+      resolvedPort = DEFAULT_RELAY_PORT;
+    } else {
+      resolvedPort = parseValidatedPort(port, "port");
+    }
+  }
+
+  const assembled = `${scheme}://${host}:${resolvedPort}`;
+  try {
+    const parsed = new URL(assembled);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error("Unsupported protocol");
+    }
+    return assembled;
+  } catch (error) {
+    throw new Error(`Invalid relay URL "${assembled}": ${error?.message || "Failed to parse URL"}`, { cause: error });
+  }
 }
 
 function getPhoneBaseUrl(phone = {}) {
-  return buildBaseUrl(phone.lastIp || phone.ip || "", phone.port || DEFAULT_RELAY_PORT);
+  return buildBaseUrl(phone.lastIp || phone.ip || "", phone.port ?? DEFAULT_RELAY_PORT);
 }
 
 function createSafeError(message, { status = 0, code = "", token = "" } = {}) {
@@ -58,8 +132,7 @@ function createSafeError(message, { status = 0, code = "", token = "" } = {}) {
 }
 
 async function fetchWithTimeout(url, options = {}, { timeoutMs = 5000, fetchImpl = null, signal: externalSignal = null, token = "" } = {}) {
-  const doFetch = typeof fetchImpl === "function" ? fetchImpl : globalThis.fetch;
-  if (typeof doFetch !== "function") {
+  if (typeof fetchImpl !== "function" && typeof globalThis.fetch !== "function") {
     throw createSafeError("Fetch API is unavailable", { code: "NO_FETCH", token });
   }
   const hasAbortController = typeof globalThis.AbortController === "function";
@@ -86,7 +159,9 @@ async function fetchWithTimeout(url, options = {}, { timeoutMs = 5000, fetchImpl
     ...(controller ? { signal: controller.signal } : {})
   };
 
-  const fetchPromise = Promise.resolve().then(() => doFetch(url, fetchOptions));
+  const fetchPromise = Promise.resolve().then(() =>
+    typeof fetchImpl === "function" ? fetchImpl(url, fetchOptions) : globalThis.fetch(url, fetchOptions)
+  );
   const timeoutPromise = new Promise((_, reject) => {
     timerId = setTimeout(() => {
       timedOut = true;
@@ -201,14 +276,14 @@ export async function pollPairingStatus(
   ip,
   port = DEFAULT_RELAY_PORT,
   requestId = "",
-  { timeoutMs = 5000, fetchImpl } = {}
+  { timeoutMs = 5000, signal = null, fetchImpl } = {}
 ) {
   const baseUrl = buildBaseUrl(ip, port);
   const cleanId = encodeURIComponent(String(requestId || "").trim());
   const response = await fetchWithTimeout(
     `${baseUrl}${API_PREFIX}/pair/status?requestId=${cleanId}`,
     { method: "GET", cache: "no-cache" },
-    { timeoutMs, fetchImpl }
+    { timeoutMs, signal, fetchImpl }
   );
   return parseJsonResponse(response, { context: "Relay pairing status" });
 }

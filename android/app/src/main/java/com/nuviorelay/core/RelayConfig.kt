@@ -8,10 +8,10 @@ enum class CacheProfile(
     val preloadPct: Int,
     val connectionsLimit: Int
 ) {
-    ECO(cacheMb = 96, readAheadPct = 90, preloadPct = 40, connectionsLimit = 25),
-    BALANCED(cacheMb = 192, readAheadPct = 95, preloadPct = 50, connectionsLimit = 40),
-    REMUX_4K(cacheMb = 384, readAheadPct = 95, preloadPct = 65, connectionsLimit = 60),
-    CUSTOM(cacheMb = 192, readAheadPct = 95, preloadPct = 50, connectionsLimit = 40);
+    ECO(cacheMb = 96, readAheadPct = 90, preloadPct = 15, connectionsLimit = 25),
+    BALANCED(cacheMb = 192, readAheadPct = 95, preloadPct = 12, connectionsLimit = 40),
+    REMUX_4K(cacheMb = 384, readAheadPct = 95, preloadPct = 8, connectionsLimit = 60),
+    CUSTOM(cacheMb = 192, readAheadPct = 95, preloadPct = 12, connectionsLimit = 40);
 
     companion object {
         fun fromName(name: String?): CacheProfile {
@@ -37,7 +37,7 @@ data class RelayConfig(
     val cacheProfile: CacheProfile = CacheProfile.BALANCED,
     val customCacheMb: Int = 192,
     val customReadAheadPct: Int = 95,
-    val customPreloadPct: Int = 50,
+    val customPreloadPct: Int = 12,
     val customConnectionsLimit: Int = 40,
     val useDiskCache: Boolean = false,
     val removeCacheOnDrop: Boolean = true,
@@ -62,7 +62,7 @@ data class RelayConfig(
             cacheProfile.readAheadPct
         }
         val preload = if (cacheProfile == CacheProfile.CUSTOM) {
-            customPreloadPct.coerceIn(10, 95)
+            customPreloadPct.coerceIn(5, 95)
         } else {
             cacheProfile.preloadPct
         }

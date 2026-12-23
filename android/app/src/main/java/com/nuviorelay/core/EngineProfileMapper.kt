@@ -50,6 +50,7 @@ object EngineProfileMapper {
             put("ConnectionsLimit", resolved.connectionsLimit)
             put("ResponsiveMode", true)
             put("PeersListenPort", 0)
+            put("EnableBonjour", false)
         }
     }
 

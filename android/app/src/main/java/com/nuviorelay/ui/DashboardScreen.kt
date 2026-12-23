@@ -267,7 +267,7 @@ fun DashboardScreen(
             MetricTile(
                 label = stringResource(R.string.label_peers_seeds),
                 value = "${metrics.connectedSeeders} / ${metrics.activePeers}",
-                subtitle = "Total: ${metrics.totalPeers}",
+                subtitle = stringResource(R.string.label_total_peers, metrics.totalPeers),
                 modifier = Modifier.weight(1f)
             )
             MetricTile(
@@ -356,10 +356,13 @@ fun DashboardScreen(
                     textStyle = MaterialTheme.typography.bodyMedium
                 )
                 Button(
-                    onClick = { onSaveDeviceName(deviceNameDraft) },
+                    onClick = {
+                        onSaveDeviceName(deviceNameDraft)
+                        Toast.makeText(context, context.getString(R.string.msg_device_name_saved), Toast.LENGTH_SHORT).show()
+                    },
                     colors = ButtonDefaults.buttonColors(containerColor = RelayColors.CyanContainer, contentColor = RelayColors.CyanPrimary)
                 ) {
-                    Text(stringResource(R.string.btn_apply_profile).substringBefore(" "))
+                    Text(stringResource(R.string.btn_save))
                 }
             }
 

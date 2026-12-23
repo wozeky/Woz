@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.content.res.Resources
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -27,15 +28,15 @@ class MainActivity : ComponentActivity() {
     override fun attachBaseContext(newBase: Context) {
         val prefs = newBase.getSharedPreferences("nuvio_relay_config", Context.MODE_PRIVATE)
         val lang = prefs.getString("language_override", "system") ?: "system"
-        if (lang == "tr" || lang == "en") {
-            val locale = Locale.forLanguageTag(lang)
-            Locale.setDefault(locale)
-            val cfg = Configuration(newBase.resources.configuration)
-            cfg.setLocale(locale)
-            super.attachBaseContext(newBase.createConfigurationContext(cfg))
+        val locale = if (lang == "tr" || lang == "en") {
+            Locale.forLanguageTag(lang)
         } else {
-            super.attachBaseContext(newBase)
+            Resources.getSystem().configuration.locales[0]
         }
+        Locale.setDefault(locale)
+        val cfg = Configuration(newBase.resources.configuration)
+        cfg.setLocale(locale)
+        super.attachBaseContext(newBase.createConfigurationContext(cfg))
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {

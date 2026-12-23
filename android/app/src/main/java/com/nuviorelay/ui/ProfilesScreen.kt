@@ -147,7 +147,7 @@ fun ProfilesScreen(
                 Slider(
                     value = draft.customPreloadPct.toFloat(),
                     onValueChange = { draft = draft.copy(customPreloadPct = it.toInt()) },
-                    valueRange = 15f..90f,
+                    valueRange = 5f..90f,
                     colors = SliderDefaults.colors(thumbColor = RelayColors.CyanPrimary, activeTrackColor = RelayColors.CyanPrimary)
                 )
 

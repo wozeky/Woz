@@ -1,5 +1,6 @@
 package com.nuviorelay.ui
 
+import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -15,15 +16,18 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -39,19 +43,38 @@ import kotlinx.coroutines.delay
 @Composable
 fun DevicesScreen(
     deviceId: String,
+    deviceName: String,
     pinState: ActivePinState,
     pendingRequests: List<PendingPairRequest>,
     pairedDevices: List<PairedTvDevice>,
+    onSaveDeviceName: (String) -> Unit,
     onGeneratePin: () -> Unit,
+    onPrunePendingRequests: () -> Unit,
     onApproveRequest: (String) -> Unit,
     onRejectRequest: (String) -> Unit,
     onRevokeDevice: (String) -> Unit
 ) {
+    val context = LocalContext.current
+    var deviceNameDraft by remember(deviceName) { mutableStateOf(deviceName) }
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(pinState.expiresAtMs, pinState.lockedUntilMs) {
+
+    // Auto-generate PIN once on opening Devices tab if none is active and not locked out
+    LaunchedEffect(Unit) {
+        onPrunePendingRequests()
+        val now = System.currentTimeMillis()
+        val isLocked = pinState.lockedUntilMs > now
+        val hasActivePin = pinState.pin != null && pinState.expiresAtMs > now
+        if (!isLocked && !hasActivePin) {
+            onGeneratePin()
+        }
+    }
+
+    LaunchedEffect(pinState.expiresAtMs, pinState.lockedUntilMs, pendingRequests.size) {
         while (true) {
             nowMs = System.currentTimeMillis()
-            if (pinState.expiresAtMs <= nowMs && pinState.lockedUntilMs <= nowMs) break
+            onPrunePendingRequests()
+            val hasPinOrLock = pinState.expiresAtMs > nowMs || pinState.lockedUntilMs > nowMs
+            if (!hasPinOrLock && pendingRequests.isEmpty()) break
             delay(1_000L)
         }
     }
@@ -75,6 +98,36 @@ fun DevicesScreen(
             text = stringResource(R.string.label_device_id, deviceId.take(12)),
             style = MaterialTheme.typography.labelSmall
         )
+
+        // Editable Phone Name card
+        RelayCard {
+            Text(stringResource(R.string.label_device_name), style = MaterialTheme.typography.labelMedium)
+            Spacer(Modifier.height(6.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = deviceNameDraft,
+                    onValueChange = { deviceNameDraft = it.take(48) },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                    textStyle = MaterialTheme.typography.bodyMedium
+                )
+                Button(
+                    onClick = {
+                        onSaveDeviceName(deviceNameDraft)
+                        Toast.makeText(context, context.getString(R.string.msg_device_name_saved), Toast.LENGTH_SHORT).show()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = RelayColors.CyanContainer,
+                        contentColor = RelayColors.CyanPrimary
+                    )
+                ) {
+                    Text(stringResource(R.string.btn_save))
+                }
+            }
+        }
 
         // PIN Pairing card
         RelayCard(borderColor = RelayColors.CyanPrimary.copy(alpha = 0.45f)) {
@@ -111,6 +164,7 @@ fun DevicesScreen(
             Spacer(Modifier.height(12.dp))
             Button(
                 onClick = onGeneratePin,
+                enabled = lockedRemainingSec == 0L,
                 shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = RelayColors.CyanPrimary,
@@ -174,7 +228,10 @@ fun DevicesScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(tv.tvName, style = MaterialTheme.typography.titleMedium)
-                            Text("FP: ${tv.fingerprint()}", style = MaterialTheme.typography.labelSmall)
+                            Text(
+                                text = stringResource(R.string.label_fingerprint, tv.fingerprint()),
+                                style = MaterialTheme.typography.labelSmall
+                            )
                             Text(
                                 text = stringResource(R.string.label_paired_at, RelayFormat.timestamp(tv.pairedAtMs)),
                                 style = MaterialTheme.typography.bodySmall

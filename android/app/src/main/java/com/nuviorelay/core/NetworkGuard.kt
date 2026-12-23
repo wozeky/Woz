@@ -66,54 +66,130 @@ class NetworkGuard(context: Context) {
     }
 
     private fun readCurrentState(): NetworkState {
-        val activeNetwork = connectivityManager.activeNetwork
-        val activeCaps = activeNetwork?.let { connectivityManager.getNetworkCapabilities(it) }
-        val isWifiOrEth = activeCaps?.let {
-            it.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                it.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
-        } ?: false
-        val isCell = activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ?: false
+        val allNetworks = try {
+            connectivityManager.allNetworks
+        } catch (_: Exception) {
+            emptyArray()
+        }
+        val activeNetwork = try {
+            connectivityManager.activeNetwork
+        } catch (_: Exception) {
+            null
+        }
+        val networksToInspect = LinkedHashSet<Network>()
+        if (activeNetwork != null) networksToInspect.add(activeNetwork)
+        networksToInspect.addAll(allNetworks)
 
-        val lanIps = enumeratePrivateLanIpv4s()
+        var isWifiOrEth = false
+        var isCell = false
+        var isConnected = false
+        val preferredWifiIps = mutableListOf<String>()
+
+        for (network in networksToInspect) {
+            val caps = try {
+                connectivityManager.getNetworkCapabilities(network)
+            } catch (_: Exception) {
+                null
+            } ?: continue
+            isConnected = true
+            val networkIsWifiOrEth = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+            if (networkIsWifiOrEth) {
+                isWifiOrEth = true
+                val lp = try {
+                    connectivityManager.getLinkProperties(network)
+                } catch (_: Exception) {
+                    null
+                }
+                val ifaceName = lp?.interfaceName?.lowercase().orEmpty()
+                if (!isExcludedInterface(ifaceName)) {
+                    lp?.linkAddresses?.forEach { la ->
+                        val addr = la.address
+                        if (addr is Inet4Address &&
+                            !addr.isLoopbackAddress &&
+                            !addr.isLinkLocalAddress &&
+                            !addr.isMulticastAddress
+                        ) {
+                            val ip = addr.hostAddress
+                            if (ip != null && SecurityManager.isPrivateLanIpv4(ip) && !ip.startsWith("127.")) {
+                                preferredWifiIps.add(ip)
+                            }
+                        }
+                    }
+                }
+            }
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                isCell = true
+            }
+        }
+
+        val fallbackIps = enumeratePrivateLanIpv4s()
+        val combinedIps = (preferredWifiIps + fallbackIps).distinct()
+            .sortedWith(compareBy({ ipPriority(it) }))
         return NetworkState(
             isWifiOrEthernet = isWifiOrEth,
             isCellular = isCell,
-            isConnected = activeCaps != null,
-            lanIpv4 = lanIps.firstOrNull(),
-            allLanIpv4s = lanIps
+            isConnected = isConnected,
+            lanIpv4 = preferredWifiIps.sortedBy { ipPriority(it) }.firstOrNull() ?: combinedIps.firstOrNull(),
+            allLanIpv4s = combinedIps
         )
     }
 
     companion object {
+        private val EXCLUDED_INTERFACE_PREFIXES = listOf(
+            "tun", "tap", "wg", "ppp", "utun", "v4-", "clat",
+            "p2p", "dummy", "rndis", "swlan", "ap", "rmnet", "ccmni", "pdp"
+        )
+
+        fun isExcludedInterface(rawName: String): Boolean {
+            val name = rawName.lowercase()
+            return EXCLUDED_INTERFACE_PREFIXES.any { name.startsWith(it) }
+        }
+
+        private fun interfacePriority(rawName: String): Int {
+            val name = rawName.lowercase()
+            return when {
+                name.startsWith("wlan") -> 0
+                name.startsWith("eth") -> 1
+                else -> 2
+            }
+        }
+
+        private fun ipPriority(ip: String): Int {
+            return when {
+                ip.startsWith("192.168.") -> 0
+                ip.startsWith("10.") -> 1
+                else -> 2
+            }
+        }
+
         fun enumeratePrivateLanIpv4s(): List<String> {
-            val results = mutableListOf<String>()
+            val candidates = mutableListOf<Pair<Int, String>>()
             try {
                 val interfaces = NetworkInterface.getNetworkInterfaces() ?: return emptyList()
                 for (iface in interfaces) {
                     if (!iface.isUp || iface.isLoopback || iface.isVirtual) continue
                     val name = iface.name.lowercase()
-                    if (name.startsWith("rmnet") || name.startsWith("ccmni") || name.startsWith("pdp")) {
+                    if (isExcludedInterface(name)) {
                         continue
                     }
+                    val prio = interfacePriority(name)
                     for (addr in iface.inetAddresses) {
                         if (addr !is Inet4Address) continue
                         if (addr.isLoopbackAddress || addr.isLinkLocalAddress || addr.isMulticastAddress) continue
                         val ip = addr.hostAddress ?: continue
                         if (SecurityManager.isPrivateLanIpv4(ip) && !ip.startsWith("127.")) {
-                            results.add(ip)
+                            candidates.add(prio to ip)
                         }
                     }
                 }
             } catch (_: Exception) {
             }
-            // Prefer 192.168.x.x, then 10.x.x.x, then 172.16-31.x.x
-            return results.distinct().sortedBy { ip ->
-                when {
-                    ip.startsWith("192.168.") -> 0
-                    ip.startsWith("10.") -> 1
-                    else -> 2
-                }
-            }
+            // Prioritize wlan*/eth*, then prefer 192.168.x.x, 10.x.x.x, 172.16-31.x.x
+            return candidates
+                .sortedWith(compareBy({ it.first }, { ipPriority(it.second) }))
+                .map { it.second }
+                .distinct()
         }
     }
 }

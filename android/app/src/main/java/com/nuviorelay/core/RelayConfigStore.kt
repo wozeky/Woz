@@ -34,7 +34,7 @@ class RelayConfigStore(context: Context) {
             cacheProfile = CacheProfile.fromName(prefs.getString(KEY_CACHE_PROFILE, CacheProfile.BALANCED.name)),
             customCacheMb = prefs.getInt(KEY_CUSTOM_CACHE_MB, 192),
             customReadAheadPct = prefs.getInt(KEY_CUSTOM_READ_AHEAD, 95),
-            customPreloadPct = prefs.getInt(KEY_CUSTOM_PRELOAD, 50),
+            customPreloadPct = prefs.getInt(KEY_CUSTOM_PRELOAD, 12),
             customConnectionsLimit = prefs.getInt(KEY_CUSTOM_CONNECTIONS, 40),
             useDiskCache = prefs.getBoolean(KEY_USE_DISK_CACHE, false),
             removeCacheOnDrop = prefs.getBoolean(KEY_REMOVE_ON_DROP, true),
@@ -74,7 +74,7 @@ class RelayConfigStore(context: Context) {
     private fun RelayConfig.sanitized(): RelayConfig = copy(
         customCacheMb = customCacheMb.coerceIn(32, 1024),
         customReadAheadPct = customReadAheadPct.coerceIn(50, 100),
-        customPreloadPct = customPreloadPct.coerceIn(10, 95),
+        customPreloadPct = customPreloadPct.coerceIn(5, 95),
         customConnectionsLimit = customConnectionsLimit.coerceIn(10, 120),
         idleShutdownMinutes = if (idleShutdownMinutes in RelayConfig.IDLE_TIMEOUT_OPTIONS) idleShutdownMinutes else 30,
         deviceName = deviceName.trim().take(48).ifEmpty { RelayConfig.defaultDeviceName() },

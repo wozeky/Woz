@@ -58,6 +58,19 @@ function normalizePriority(priority, fallback = 0) {
   return Math.max(0, Math.trunc(Number(fallback) || 0));
 }
 
+function isPrivateLanPrefixOctets(first, second) {
+  if (first === 10) {
+    return true;
+  }
+  if (first === 172 && second >= 16 && second <= 31) {
+    return true;
+  }
+  if (first === 192 && second === 168) {
+    return true;
+  }
+  return false;
+}
+
 function extractIpv4SubnetPrefix(ip) {
   const parts = String(ip || "")
     .trim()
@@ -67,6 +80,30 @@ function extractIpv4SubnetPrefix(ip) {
   }
   const nums = parts.map((part) => Number(part));
   if (nums.some((num, idx) => !Number.isInteger(num) || num < 0 || num > 255 || !/^\d{1,3}$/.test(parts[idx]))) {
+    return "";
+  }
+  if (!isPrivateLanPrefixOctets(nums[0], nums[1])) {
+    return "";
+  }
+  return `${nums[0]}.${nums[1]}.${nums[2]}`;
+}
+
+function normalizeSubnetPrefix(value) {
+  const fromIp = extractIpv4SubnetPrefix(value);
+  if (fromIp) {
+    return fromIp;
+  }
+  const parts = String(value || "")
+    .trim()
+    .split(".");
+  if (parts.length !== 3) {
+    return "";
+  }
+  const nums = parts.map((part) => Number(part));
+  if (nums.some((num, idx) => !Number.isInteger(num) || num < 0 || num > 255 || !/^\d{1,3}$/.test(parts[idx]))) {
+    return "";
+  }
+  if (!isPrivateLanPrefixOctets(nums[0], nums[1])) {
     return "";
   }
   return `${nums[0]}.${nums[1]}.${nums[2]}`;
@@ -113,7 +150,7 @@ function normalizeSettings(raw = {}, existingTvId = "") {
     autoFailoverEnabled: source.autoFailoverEnabled !== false,
     tvId,
     tvName: String(source.tvName || DEFAULT_SETTINGS.tvName).trim() || DEFAULT_SETTINGS.tvName,
-    lastSubnetPrefix: extractIpv4SubnetPrefix(source.lastSubnetPrefix) || String(source.lastSubnetPrefix || "").trim()
+    lastSubnetPrefix: normalizeSubnetPrefix(source.lastSubnetPrefix)
   };
 }
 

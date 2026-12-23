@@ -15,10 +15,21 @@ function isValidIpv4Prefix(value) {
   if (parts.length !== 3) {
     return false;
   }
-  return parts.every((part) => {
-    const num = Number(part);
-    return Number.isInteger(num) && num >= 0 && num <= 255 && /^\d{1,3}$/.test(part);
-  });
+  const nums = parts.map((part) => Number(part));
+  if (nums.some((num, idx) => !Number.isInteger(num) || num < 0 || num > 255 || !/^\d{1,3}$/.test(parts[idx]))) {
+    return false;
+  }
+  const [first, second] = nums;
+  if (first === 10) {
+    return true;
+  }
+  if (first === 172 && second >= 16 && second <= 31) {
+    return true;
+  }
+  if (first === 192 && second === 168) {
+    return true;
+  }
+  return false;
 }
 
 export function buildPrioritizedHostList(subnetPrefix) {
@@ -276,7 +287,7 @@ export async function findReadyPairedPhone({
 export async function discoverAllLanPhones({
   subnetPrefix = "",
   concurrency = 12,
-  scanTimeoutMs = 450,
+  scanTimeoutMs = 900,
   onProgress = null,
   signal = null,
   fetchImpl,
@@ -286,46 +297,56 @@ export async function discoverAllLanPhones({
 } = {}) {
   const settings = store && typeof store.get === "function" ? store.get() : { pairedPhones: [] };
   const pairedIds = new Set((settings.pairedPhones || []).map((phone) => String(phone?.deviceId || "").trim()));
-  const targetPrefix =
+  const prefixes =
     subnetPrefix && isValidIpv4Prefix(subnetPrefix)
-      ? String(subnetPrefix).trim()
-      : detectLocalSubnetPrefix({ pairedPhones: settings.pairedPhones || [], store, runtime });
+      ? [String(subnetPrefix).trim()]
+      : detectLocalSubnetPrefixes({ pairedPhones: settings.pairedPhones || [], store, runtime });
 
-  const hosts = buildPrioritizedHostList(targetPrefix);
   const foundById = new Map();
-  let scanned = 0;
+  let matchedSubnetPrefix = "";
 
-  await runWithConcurrency(hosts, concurrency, async (ip) => {
-    if (signal?.aborted) {
-      return;
+  for (const prefix of prefixes) {
+    if (signal?.aborted || foundById.size > 0) {
+      break;
     }
-    try {
-      const ping = await pingImpl(ip, DEFAULT_RELAY_PORT, { timeoutMs: scanTimeoutMs, fetchImpl, signal });
-      const deviceId = String(ping?.deviceId || "").trim();
-      if (deviceId) {
-        foundById.set(deviceId, {
-          deviceId,
-          name: String(ping.deviceName || ping.name || "Android Phone").trim(),
-          ip,
-          lastIp: ip,
-          port: Number(ping.port || DEFAULT_RELAY_PORT),
-          engineReady: Boolean(ping.engineReady),
-          activeStreams: Number.isFinite(Number(ping.activeStreams)) ? Number(ping.activeStreams) : 0,
-          latencyMs: Number.isFinite(Number(ping.latencyMs)) ? Number(ping.latencyMs) : 0,
-          pairingRequired: ping.pairingRequired !== false,
-          paired: pairedIds.has(deviceId),
-          version: ping.version || ""
-        });
+    const hosts = buildPrioritizedHostList(prefix);
+    let scanned = 0;
+
+    await runWithConcurrency(hosts, concurrency, async (ip) => {
+      if (signal?.aborted) {
+        return;
       }
-    } catch (_) {}
-    scanned += 1;
-    if (!signal?.aborted && typeof onProgress === "function") {
-      onProgress({ scanned, total: hosts.length, foundCount: foundById.size, subnetPrefix: targetPrefix });
-    }
-  });
+      try {
+        const ping = await pingImpl(ip, DEFAULT_RELAY_PORT, { timeoutMs: scanTimeoutMs, fetchImpl, signal });
+        const deviceId = String(ping?.deviceId || "").trim();
+        if (deviceId) {
+          if (!matchedSubnetPrefix) {
+            matchedSubnetPrefix = prefix;
+          }
+          foundById.set(deviceId, {
+            deviceId,
+            name: String(ping.deviceName || ping.name || "Android Phone").trim(),
+            ip,
+            lastIp: ip,
+            port: Number(ping.port || DEFAULT_RELAY_PORT),
+            engineReady: Boolean(ping.engineReady),
+            activeStreams: Number.isFinite(Number(ping.activeStreams)) ? Number(ping.activeStreams) : 0,
+            latencyMs: Number.isFinite(Number(ping.latencyMs)) ? Number(ping.latencyMs) : 0,
+            pairingRequired: ping.pairingRequired !== false,
+            paired: pairedIds.has(deviceId),
+            version: ping.version || ""
+          });
+        }
+      } catch (_) {}
+      scanned += 1;
+      if (!signal?.aborted && typeof onProgress === "function") {
+        onProgress({ scanned, total: hosts.length, foundCount: foundById.size, subnetPrefix: prefix });
+      }
+    });
+  }
 
-  if (store && typeof store.set === "function" && targetPrefix) {
-    store.set({ lastSubnetPrefix: targetPrefix });
+  if (foundById.size > 0 && !signal?.aborted && matchedSubnetPrefix && store && typeof store.set === "function") {
+    store.set({ lastSubnetPrefix: matchedSubnetPrefix });
   }
 
   return Array.from(foundById.values()).sort((a, b) => a.latencyMs - b.latencyMs);

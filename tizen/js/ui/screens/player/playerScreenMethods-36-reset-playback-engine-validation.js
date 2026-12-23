@@ -513,6 +513,9 @@ export function createPlayerScreenMethods36() {
     },
     getCurrentEngineFsStatsUrl() {
       const state = this.currentEngineFsStream || null;
+      if (state?.baseUrlKind === "nuvio-relay") {
+        return "";
+      }
       const playbackUrl = String(state?.playbackUrl || this.activePlaybackUrl || "").trim();
       const infoHash = String(state?.infoHash || "")
         .trim()
@@ -529,6 +532,11 @@ export function createPlayerScreenMethods36() {
       }
     },
     async fetchCurrentEngineFsStats({ timeoutMs = 3500 } = {}) {
+      if (this.currentEngineFsStream?.baseUrlKind === "nuvio-relay") {
+        return typeof internals.RelayPlaybackCoordinator?.getActiveTorrentStat === "function"
+          ? internals.RelayPlaybackCoordinator.getActiveTorrentStat({ timeoutMs }).catch(() => null)
+          : null;
+      }
       if (VegaTorrentService.isAvailable()) {
         return this.currentEngineFsStream ? VegaTorrentService.stats().catch(() => null) : null;
       }

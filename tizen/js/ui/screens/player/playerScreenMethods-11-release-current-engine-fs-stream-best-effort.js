@@ -39,6 +39,12 @@ export function createPlayerScreenMethods11() {
       if (!target?.infoHash) {
         return;
       }
+      if (target.baseUrlKind === "nuvio-relay") {
+        internals.RelayPlaybackCoordinator?.dropOnPageExit?.(target.infoHash, {
+          relayDeviceId: target.relayDeviceId || ""
+        });
+        return;
+      }
       const playbackUrl = String(target.playbackUrl || target.publicPlaybackUrl || this.activePlaybackUrl || "").trim();
       if (!playbackUrl) {
         return;

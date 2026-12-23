@@ -17,7 +17,7 @@ class EngineProfileMapperTest {
 
         assertEquals(96L * 1024L * 1024L, sets.getLong("CacheSize"))
         assertEquals(90, sets.getInt("ReaderReadAHead"))
-        assertEquals(40, sets.getInt("PreloadCache"))
+        assertEquals(15, sets.getInt("PreloadCache"))
         assertEquals(25, sets.getInt("ConnectionsLimit"))
         assertFalse(sets.getBoolean("UseDisk"))
         assertEquals("", sets.getString("TorrentsSavePath"))
@@ -46,7 +46,7 @@ class EngineProfileMapperTest {
         val sets = body.getJSONObject("sets")
         assertEquals(384L * 1024L * 1024L, sets.getLong("CacheSize"))
         assertEquals(95, sets.getInt("ReaderReadAHead"))
-        assertEquals(65, sets.getInt("PreloadCache"))
+        assertEquals(8, sets.getInt("PreloadCache"))
         assertEquals(60, sets.getInt("ConnectionsLimit"))
         assertTrue(sets.getBoolean("UseDisk"))
         assertEquals("/data/user/0/com.nuviorelay/files/torrserver/cache", sets.getString("TorrentsSavePath"))

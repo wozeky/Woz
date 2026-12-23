@@ -547,9 +547,14 @@ export {
   RelaySettingsStore,
   RelayPlaybackCoordinator,
   evaluatePlaybackRisks,
+  isTrackCompatibleWithTizenAvPlay,
   selectBestCompatibleAudioTrack
 };
 
 import { RelaySettingsStore } from "../../../core/relay/relaySettingsStore.js";
 import { RelayPlaybackCoordinator } from "../../../core/relay/relayPlaybackCoordinator.js";
-import { evaluatePlaybackRisks, selectBestCompatibleAudioTrack } from "../../../core/relay/relayAudioCodecPolicy.js";
+import {
+  evaluatePlaybackRisks,
+  isTrackCompatibleWithTizenAvPlay,
+  selectBestCompatibleAudioTrack
+} from "../../../core/relay/relayAudioCodecPolicy.js";

@@ -201,8 +201,22 @@ export function createPlayerScreenMethods51() {
         return null;
       }
       const options = this.collectAudioOptionItems();
+      const preferAvPlayCompatible =
+        Boolean(Environment.isTizen?.()) &&
+        internals.RelaySettingsStore?.get?.()?.autoSelectCompatibleAudio !== false &&
+        typeof internals.isTrackCompatibleWithTizenAvPlay === "function";
+      const isAvPlayCompatible = (entry) => internals.isTrackCompatibleWithTizenAvPlay(entry)?.compatible === true;
       for (const target of normalizedTargets) {
         const compatibleOptions = options.filter((entry) => !entry.requiresAudioConversion);
+        if (preferAvPlayCompatible) {
+          const avPlaySafeOptions = compatibleOptions.filter(isAvPlayCompatible);
+          const avPlaySafeMatch =
+            avPlaySafeOptions.find((entry) => entry.supported && entry.languageKey === target) ||
+            avPlaySafeOptions.find((entry) => entry.supported && this.matchesStartupAudioTarget(entry, target));
+          if (avPlaySafeMatch) {
+            return avPlaySafeMatch;
+          }
+        }
         const compatibleMatch =
           compatibleOptions.find((entry) => entry.supported && entry.languageKey === target) ||
           compatibleOptions.find((entry) => entry.supported && this.matchesStartupAudioTarget(entry, target));
@@ -371,19 +385,33 @@ export function createPlayerScreenMethods51() {
           return false;
         }
       }
+      const preferAvPlayCompatible =
+        Boolean(Environment.isTizen?.()) &&
+        internals.RelaySettingsStore?.get?.()?.autoSelectCompatibleAudio !== false &&
+        typeof internals.isTrackCompatibleWithTizenAvPlay === "function";
+      const isAvPlayCompatible = (entry) =>
+        !preferAvPlayCompatible || internals.isTrackCompatibleWithTizenAvPlay(entry)?.compatible === true;
       if (!preferredTargets.length) {
         // "None" keeps the stream's default track, but a default left on a
-        // convertible-only list (DTS/TrueHD on webOS) needs the fallback select.
+        // convertible-only list (DTS/TrueHD on webOS) or unsupported Tizen codec
+        // needs the fallback select.
+        const selectedOptionForDefault = audioOptions.find((entry) => entry.selected);
         const hasCompatibleOption = audioOptions.some(
-          (entry) => entry.supported && !entry.requiresAudioConversion && !(isStillLoading && entry.entry?.implicitAudioTrack)
+          (entry) =>
+            entry.supported &&
+            !entry.requiresAudioConversion &&
+            isAvPlayCompatible(entry) &&
+            !(isStillLoading && entry.entry?.implicitAudioTrack)
         );
+        const selectedUnsupportedOnTizen =
+          preferAvPlayCompatible && selectedOptionForDefault && !isAvPlayCompatible(selectedOptionForDefault);
         if (!hasCompatibleOption && isStillLoading) {
           const retryingTrackDiscovery = this.scheduleStartupAudioPreferenceRetry();
           if (retryingTrackDiscovery || this.isAudioPreferenceDiscoveryPending()) {
             return false;
           }
         }
-        if (!hasCompatibleOption) {
+        if (!hasCompatibleOption || selectedUnsupportedOnTizen) {
           return this.applyStartupAudioFallback();
         }
         this.clearStartupAudioPreferenceRetry();
@@ -401,10 +429,14 @@ export function createPlayerScreenMethods51() {
       const selectedOption = this.collectAudioOptionItems().find((entry) => entry.selected);
       const selectedTargetIndex = getPreferredTargetIndex(selectedOption);
       const bestPreferredOption = this.findStartupPreferredAudioOption(preferredTargets);
+      const selectedNeedsCompatUpgrade =
+        Boolean(selectedOption?.requiresAudioConversion) ||
+        (preferAvPlayCompatible && Boolean(selectedOption) && !isAvPlayCompatible(selectedOption));
       const compatiblePreferredAvailable =
-        selectedOption?.requiresAudioConversion &&
+        selectedNeedsCompatUpgrade &&
         bestPreferredOption &&
         !bestPreferredOption.requiresAudioConversion &&
+        isAvPlayCompatible(bestPreferredOption) &&
         getPreferredTargetIndex(bestPreferredOption) <= selectedTargetIndex;
       if (
         selectionReady(selectedOption) &&

@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { buildDiagnosticReport, formatDiagnosticText, redactSensitiveData } from "./relayDiagnostics.js";
 import {
+  buildBaseUrl,
   classifyLanReadiness,
+  pingPhone,
   pollPairingStatus,
   redactRelaySecret,
   requestPairing,
@@ -145,4 +147,43 @@ test("diagnostics and error redaction never leak tokens, PINs, or stream tokens"
   assert.equal(deep.nested.token, "[REDACTED]");
   assert.equal(deep.nested.pin, "[REDACTED]");
   assert.equal(deep.nested.ok, "keep");
+});
+
+test("buildBaseUrl strips BiDi/control chars, avoids double ports, validates ports and URLs", () => {
+  assert.equal(buildBaseUrl("\u200E192\u200F,168\u200B,1\uFEFF,45\u00A0"), "http://192.168.1.45:8765");
+  assert.equal(buildBaseUrl("http://\u200E192,168,1,45:9000/api/v1/ping"), "http://192.168.1.45:9000");
+  assert.equal(buildBaseUrl("https://\u200F192.168.1.45\u200B"), "https://192.168.1.45:8765");
+  assert.equal(buildBaseUrl("192.168.1.45:8765", 8765), "http://192.168.1.45:8765");
+  assert.equal(buildBaseUrl("192.168.1.45:8123", 8765), "http://192.168.1.45:8123");
+  assert.equal(buildBaseUrl("192.168.1.45", 9090), "http://192.168.1.45:9090");
+
+  assert.throws(() => buildBaseUrl("192.168.1.45:0"), /Invalid relay port/);
+  assert.throws(() => buildBaseUrl("192.168.1.45:65536"), /Invalid relay port/);
+  assert.throws(() => buildBaseUrl("192.168.1.45:abc"), /Invalid relay port/);
+  assert.throws(() => buildBaseUrl("192.168.1.45", 70000), /Invalid relay port/);
+  assert.throws(() => buildBaseUrl("192.168.1.45:8765:8765"), /Invalid relay/);
+  assert.throws(() => buildBaseUrl("\u200E\u200F\u200B"), /Missing relay/);
+});
+
+test("pingPhone invokes globalThis.fetch with globalThis receiver (no Illegal invocation)", async () => {
+  const originalFetch = globalThis.fetch;
+  let capturedReceiver = null;
+  let capturedUrl = "";
+  globalThis.fetch = function mockGlobalFetch(url) {
+    capturedReceiver = this;
+    capturedUrl = url;
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ deviceId: "p1", deviceName: "Phone", port: 8765, engineReady: true })
+    });
+  };
+  try {
+    const res = await pingPhone("192.168.1.77", 8765, { timeoutMs: 1000 });
+    assert.equal(capturedReceiver, globalThis);
+    assert.equal(capturedUrl, "http://192.168.1.77:8765/api/v1/ping");
+    assert.equal(res.deviceId, "p1");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

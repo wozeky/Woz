@@ -1,5 +1,6 @@
 package com.nuviorelay.ui
 
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -25,6 +26,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
@@ -38,6 +40,7 @@ import com.nuviorelay.R
 import com.nuviorelay.core.LiveMetrics
 import com.nuviorelay.core.LogEntry
 import com.nuviorelay.ui.theme.RelayColors
+import kotlinx.coroutines.launch
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -47,10 +50,11 @@ import java.util.Locale
 fun DiagnosticsScreen(
     metrics: LiveMetrics,
     logs: List<LogEntry>,
-    onExportReport: (format: String) -> File?,
+    onExportReport: suspend (format: String) -> File?,
     onClearLogs: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
 
     Column(
         modifier = Modifier
@@ -100,13 +104,13 @@ fun DiagnosticsScreen(
             MetricTile(
                 label = stringResource(R.string.label_ram_usage),
                 value = "${metrics.appRamUsedMb} MB",
-                subtitle = "${metrics.sysRamAvailMb}/${metrics.sysRamTotalMb} MB free",
+                subtitle = stringResource(R.string.label_ram_free, metrics.sysRamAvailMb, metrics.sysRamTotalMb),
                 modifier = Modifier.weight(1f)
             )
             MetricTile(
                 label = stringResource(R.string.label_engine_restarts),
                 value = metrics.engineRestarts.toString(),
-                subtitle = "SDK ${Build.VERSION.SDK_INT}",
+                subtitle = stringResource(R.string.label_sdk_version, Build.VERSION.SDK_INT),
                 accent = if (metrics.engineRestarts > 0) RelayColors.Warning else RelayColors.Success,
                 modifier = Modifier.weight(1f)
             )
@@ -115,7 +119,12 @@ fun DiagnosticsScreen(
         // Export actions
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             Button(
-                onClick = { shareExported(context, onExportReport("txt"), "text/plain") },
+                onClick = {
+                    scope.launch {
+                        val file = onExportReport("txt")
+                        shareExported(context, file, "text/plain")
+                    }
+                },
                 modifier = Modifier.weight(1f),
                 shape = RoundedCornerShape(10.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = RelayColors.CyanContainer, contentColor = RelayColors.CyanPrimary)
@@ -123,7 +132,12 @@ fun DiagnosticsScreen(
                 Text(stringResource(R.string.btn_export_txt), fontWeight = FontWeight.Bold, maxLines = 1)
             }
             Button(
-                onClick = { shareExported(context, onExportReport("json"), "application/json") },
+                onClick = {
+                    scope.launch {
+                        val file = onExportReport("json")
+                        shareExported(context, file, "application/json")
+                    }
+                },
                 modifier = Modifier.weight(1f),
                 shape = RoundedCornerShape(10.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = RelayColors.CyanContainer, contentColor = RelayColors.CyanPrimary)
@@ -180,12 +194,18 @@ private fun shareExported(context: Context, file: File?, mimeType: String) {
     }
     try {
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val clipData = ClipData.newRawUri(file.name, uri)
         val shareIntent = Intent(Intent.ACTION_SEND).apply {
             type = mimeType
             putExtra(Intent.EXTRA_STREAM, uri)
+            this.clipData = clipData
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        context.startActivity(Intent.createChooser(shareIntent, file.name))
+        val chooser = Intent.createChooser(shareIntent, file.name).apply {
+            this.clipData = clipData
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(chooser)
     } catch (_: Exception) {
         Toast.makeText(context, context.getString(R.string.msg_export_error), Toast.LENGTH_SHORT).show()
     }
