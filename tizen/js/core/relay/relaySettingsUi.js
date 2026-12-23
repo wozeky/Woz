@@ -335,21 +335,25 @@ export function registerNuvioRelaySettingsActions(context) {
   const openManualIpDialog = () => {
     const currentSettings = RelaySettingsStore.get();
     const defaultPrefix = currentSettings.lastSubnetPrefix || "192.168.1";
+    const lastPhoneIp = currentSettings.pairedPhones?.[0]?.lastIp || "";
     settingsScreen.openTextDialog({
       title: "Enter Phone IP Address",
       subtitle: "Shown on Nuvio Relay Dashboard (e.g. 192.168.1.45)",
+      value: lastPhoneIp,
       placeholder: `${defaultPrefix}.100`,
       returnFocusKey: "playback:relayScanAndPair",
       onSubmit: async (rawIp) => {
         const cleaned = String(rawIp || "")
-          .trim()
+          .replace(/[\s\u200B-\u200D\uFEFF\u00A0]/g, "")
+          .replace(/,/g, ".")
           .replace(/^https?:\/\//i, "")
-          .replace(/\/.*$/, "");
+          .replace(/\/.*$/, "")
+          .replace(/[^0-9a-zA-Z.:-]/g, "");
         const [host, portPart] = cleaned.split(":");
         const port = Number(portPart) > 0 ? Number(portPart) : DEFAULT_RELAY_PORT;
-        if (!host) {
+        if (!host || !/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) {
           if (settingsScreen.textDialog) {
-            settingsScreen.textDialog.statusMessage = "Enter a valid LAN IPv4 address.";
+            settingsScreen.textDialog.statusMessage = `Invalid IPv4: "${host || ""}" (example: ${defaultPrefix}.128)`;
             settingsScreen.textDialog.statusKind = "error";
           }
           rerender();

@@ -16,14 +16,28 @@ export function redactRelaySecret(value, secret = "") {
     .replace(/(authorization["']?\s*[:=]\s*["']?(?:bearer\s+)?)[^\s"',;}\]]+/gi, "$1[REDACTED]");
 }
 
+function sanitizeHost(value) {
+  return String(value || "")
+    .replace(/[\s\u200B-\u200D\uFEFF\u00A0]/g, "")
+    .replace(/,/g, ".")
+    .replace(/[^a-zA-Z0-9.:[\]-]/g, "")
+    .trim();
+}
+
 function buildBaseUrl(ip, port = DEFAULT_RELAY_PORT) {
-  const host = String(ip || "").trim();
+  let host = String(ip || "")
+    .replace(/[\s\u200B-\u200D\uFEFF\u00A0]/g, "")
+    .trim();
   const normalizedPort = Number.isInteger(Number(port)) && Number(port) > 0 ? Number(port) : DEFAULT_RELAY_PORT;
   if (!host) {
     throw new Error("Missing relay phone IP address");
   }
   if (/^https?:\/\//i.test(host)) {
     return host.replace(/\/+$/, "");
+  }
+  host = sanitizeHost(host);
+  if (!host) {
+    throw new Error("Invalid relay phone IP address");
   }
   return `http://${host}:${normalizedPort}`;
 }
