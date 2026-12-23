@@ -275,9 +275,10 @@ export async function findReadyPairedPhone({
 
 export async function discoverAllLanPhones({
   subnetPrefix = "",
-  concurrency = 24,
-  scanTimeoutMs = 600,
+  concurrency = 12,
+  scanTimeoutMs = 450,
   onProgress = null,
+  signal = null,
   fetchImpl,
   store = RelaySettingsStore,
   runtime = globalThis,
@@ -295,8 +296,11 @@ export async function discoverAllLanPhones({
   let scanned = 0;
 
   await runWithConcurrency(hosts, concurrency, async (ip) => {
+    if (signal?.aborted) {
+      return;
+    }
     try {
-      const ping = await pingImpl(ip, DEFAULT_RELAY_PORT, { timeoutMs: scanTimeoutMs, fetchImpl });
+      const ping = await pingImpl(ip, DEFAULT_RELAY_PORT, { timeoutMs: scanTimeoutMs, fetchImpl, signal });
       const deviceId = String(ping?.deviceId || "").trim();
       if (deviceId) {
         foundById.set(deviceId, {
@@ -315,7 +319,7 @@ export async function discoverAllLanPhones({
       }
     } catch (_) {}
     scanned += 1;
-    if (typeof onProgress === "function") {
+    if (!signal?.aborted && typeof onProgress === "function") {
       onProgress({ scanned, total: hosts.length, foundCount: foundById.size, subnetPrefix: targetPrefix });
     }
   });

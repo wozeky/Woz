@@ -138,13 +138,13 @@ function buildAuthHeaders(phone = {}, extraHeaders = {}) {
   return headers;
 }
 
-export async function pingPhone(ip, port = DEFAULT_RELAY_PORT, { timeoutMs = 600, fetchImpl } = {}) {
+export async function pingPhone(ip, port = DEFAULT_RELAY_PORT, { timeoutMs = 600, signal = null, fetchImpl } = {}) {
   const baseUrl = buildBaseUrl(ip, port);
   const startedAt = Date.now();
   const response = await fetchWithTimeout(
     `${baseUrl}${API_PREFIX}/ping`,
     { method: "GET", cache: "no-cache" },
-    { timeoutMs, fetchImpl }
+    { timeoutMs, signal, fetchImpl }
   );
   const payload = await parseJsonResponse(response, { context: "Relay ping" });
   const latencyMs = Math.max(0, Date.now() - startedAt);

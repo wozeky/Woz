@@ -1,7 +1,13 @@
 import { buildDiagnosticReport, formatDiagnosticText } from "./relayDiagnostics.js";
 import { discoverAllLanPhones, findReadyPairedPhone, getLastDiscovery } from "./relayDiscovery.js";
 import { RelayPlaybackCoordinator } from "./relayPlaybackCoordinator.js";
-import { pollPairingStatus, requestPairing, runLanSpeedTest } from "./relayProtocol.js";
+import {
+  DEFAULT_RELAY_PORT,
+  pingPhone,
+  pollPairingStatus,
+  requestPairing,
+  runLanSpeedTest
+} from "./relayProtocol.js";
 import { RelaySettingsStore } from "./relaySettingsStore.js";
 
 const ENGINE_MODE_LABELS = {
@@ -122,11 +128,14 @@ export function renderNuvioRelaySettingsMarkup(model, { t, escapeHtml }) {
   `;
 }
 
-export function registerNuvioRelaySettingsActions(context, model) {
+export function registerNuvioRelaySettingsActions(context) {
   const settingsScreen = context || this;
-  const rerender = () => {
+  const rerender = (options = { refreshModel: false }) => {
+    if (settingsScreen.isMounted === false) {
+      return;
+    }
     if (typeof settingsScreen.render === "function") {
-      settingsScreen.render();
+      void settingsScreen.render(options);
     }
   };
 
@@ -177,11 +186,10 @@ export function registerNuvioRelaySettingsActions(context, model) {
       deviceId: pairingResult.deviceId || phone.deviceId,
       name: pairingResult.deviceName || phone.name,
       lastIp: phone.ip || phone.lastIp,
-      port: phone.port || 8765,
+      port: phone.port || DEFAULT_RELAY_PORT,
       token: pairingResult.token,
       lastSeenAt: Date.now()
     });
-    rerender();
     settingsScreen.openOptionDialog({
       title: "Phone Paired",
       message: `Paired with ${pairingResult.deviceName || phone.name} (${phone.ip || phone.lastIp}).`,
@@ -190,6 +198,7 @@ export function registerNuvioRelaySettingsActions(context, model) {
       returnFocusKey: "playback:relayScanAndPair",
       onSelect: () => true
     });
+    rerender();
   };
 
   const startApprovalPolling = async (phone, requestId) => {
@@ -211,6 +220,7 @@ export function registerNuvioRelaySettingsActions(context, model) {
             returnFocusKey: "playback:relayScanAndPair",
             onSelect: () => true
           });
+          rerender();
           return;
         }
       } catch (_) {}
@@ -223,6 +233,7 @@ export function registerNuvioRelaySettingsActions(context, model) {
       returnFocusKey: "playback:relayScanAndPair",
       onSelect: () => true
     });
+    rerender();
   };
 
   const beginPairingFlow = (phone) => {
@@ -263,6 +274,7 @@ export function registerNuvioRelaySettingsActions(context, model) {
                     returnFocusKey: "playback:relayScanAndPair",
                     onSelect: () => true
                   });
+                  rerender();
                   void startApprovalPolling(phone, res.requestId);
                   return false;
                 }
@@ -280,6 +292,7 @@ export function registerNuvioRelaySettingsActions(context, model) {
               return false;
             }
           });
+          rerender();
           return false;
         }
         void requestPairing(phone.ip, phone.port, {
@@ -298,6 +311,7 @@ export function registerNuvioRelaySettingsActions(context, model) {
                 returnFocusKey: "playback:relayScanAndPair",
                 onSelect: () => true
               });
+              rerender();
               void startApprovalPolling(phone, res.requestId);
             }
           })
@@ -310,44 +324,160 @@ export function registerNuvioRelaySettingsActions(context, model) {
               returnFocusKey: "playback:relayScanAndPair",
               onSelect: () => true
             });
+            rerender();
           });
         return true;
       }
     });
+    rerender();
   };
 
-  settingsScreen.actionMap.set("playback:relayScanAndPair", () => {
+  const openManualIpDialog = () => {
+    const currentSettings = RelaySettingsStore.get();
+    const defaultPrefix = currentSettings.lastSubnetPrefix || "192.168.1";
+    settingsScreen.openTextDialog({
+      title: "Enter Phone IP Address",
+      subtitle: "Shown on Nuvio Relay Dashboard (e.g. 192.168.1.45)",
+      placeholder: `${defaultPrefix}.100`,
+      returnFocusKey: "playback:relayScanAndPair",
+      onSubmit: async (rawIp) => {
+        const cleaned = String(rawIp || "")
+          .trim()
+          .replace(/^https?:\/\//i, "")
+          .replace(/\/.*$/, "");
+        const [host, portPart] = cleaned.split(":");
+        const port = Number(portPart) > 0 ? Number(portPart) : DEFAULT_RELAY_PORT;
+        if (!host) {
+          if (settingsScreen.textDialog) {
+            settingsScreen.textDialog.statusMessage = "Enter a valid LAN IPv4 address.";
+            settingsScreen.textDialog.statusKind = "error";
+          }
+          rerender();
+          return false;
+        }
+        try {
+          const ping = await pingPhone(host, port, { timeoutMs: 2500 });
+          const phone = {
+            deviceId: String(ping.deviceId || host),
+            name: String(ping.deviceName || ping.name || "Android Phone").trim(),
+            ip: host,
+            lastIp: host,
+            port: Number(ping.port || port),
+            latencyMs: ping.latencyMs || 0
+          };
+          beginPairingFlow(phone);
+          return false;
+        } catch (error) {
+          if (settingsScreen.textDialog) {
+            settingsScreen.textDialog.statusMessage =
+              error?.message || `Could not reach Nuvio Relay at ${host}:${port}.`;
+            settingsScreen.textDialog.statusKind = "error";
+          }
+          rerender();
+          return false;
+        }
+      }
+    });
+    rerender();
+  };
+
+  const startLanScan = () => {
+    const scanAbortController = typeof globalThis.AbortController === "function" ? new globalThis.AbortController() : null;
+    let cancelled = false;
+    const cancelScan = () => {
+      cancelled = true;
+      try {
+        scanAbortController?.abort();
+      } catch (_) {}
+    };
+
     settingsScreen.openOptionDialog({
       title: "Scanning LAN…",
       message: "Looking for Android phones running Nuvio Relay on port 8765.",
-      options: [{ id: "wait", label: "Scanning…" }],
-      selectedId: "wait",
+      options: [
+        { id: "manual", label: "Enter Phone IP Manually" },
+        { id: "cancel", label: "Cancel" }
+      ],
+      selectedId: "manual",
       returnFocusKey: "playback:relayScanAndPair",
-      onSelect: () => false
+      onClose: () => cancelScan(),
+      onSelect: (option) => {
+        cancelScan();
+        if (option.id === "manual") {
+          openManualIpDialog();
+          return false;
+        }
+        return true;
+      }
     });
-    void discoverAllLanPhones()
+    rerender();
+
+    let lastProgressRenderAt = 0;
+    void discoverAllLanPhones({
+      signal: scanAbortController?.signal || null,
+      onProgress: ({ scanned, total, foundCount, subnetPrefix }) => {
+        if (cancelled) {
+          return;
+        }
+        const now = Date.now();
+        if (now - lastProgressRenderAt < 650 && scanned < total) {
+          return;
+        }
+        lastProgressRenderAt = now;
+        if (settingsScreen.optionDialog && settingsScreen.optionDialog.title === "Scanning LAN…") {
+          settingsScreen.optionDialog.message = `Subnet ${subnetPrefix}.x · ${scanned}/${total} checked · ${foundCount} found`;
+          rerender();
+        }
+      }
+    })
       .then((phones) => {
+        if (cancelled) {
+          return;
+        }
         if (!phones.length) {
           settingsScreen.openOptionDialog({
             title: "No Phones Found",
-            message: "Ensure Nuvio Relay is running on your Android phone on the same Wi-Fi/LAN.",
-            options: [{ id: "ok", label: "Close" }],
-            selectedId: "ok",
+            message:
+              "Ensure Nuvio Relay is running on the same Wi-Fi/LAN, or enter your phone IP once manually.",
+            options: [
+              { id: "manual", label: "Enter Phone IP Manually" },
+              { id: "retry", label: "Retry LAN Scan" },
+              { id: "close", label: "Close" }
+            ],
+            selectedId: "manual",
             returnFocusKey: "playback:relayScanAndPair",
-            onSelect: () => true
+            onSelect: (option) => {
+              if (option.id === "manual") {
+                openManualIpDialog();
+                return false;
+              }
+              if (option.id === "retry") {
+                startLanScan();
+                return false;
+              }
+              return true;
+            }
           });
+          rerender();
           return;
         }
         settingsScreen.openOptionDialog({
           title: "Select Relay Phone",
-          options: phones.map((phone) => ({
-            id: phone.deviceId,
-            label: `${phone.name} (${phone.ip}:${phone.port})`,
-            description: phone.paired ? "Already paired · re-pair" : `${phone.latencyMs} ms`
-          })),
+          options: [
+            ...phones.map((phone) => ({
+              id: phone.deviceId,
+              label: `${phone.name} (${phone.ip}:${phone.port})`,
+              description: phone.paired ? "Already paired · re-pair" : `${phone.latencyMs} ms`
+            })),
+            { id: "__manual__", label: "Enter Phone IP Manually" }
+          ],
           selectedId: phones[0].deviceId,
           returnFocusKey: "playback:relayScanAndPair",
           onSelect: (option) => {
+            if (option.id === "__manual__") {
+              openManualIpDialog();
+              return false;
+            }
             const picked = phones.find((entry) => entry.deviceId === option.id);
             if (picked) {
               beginPairingFlow(picked);
@@ -355,17 +485,35 @@ export function registerNuvioRelaySettingsActions(context, model) {
             return false;
           }
         });
+        rerender();
       })
       .catch((error) => {
+        if (cancelled) {
+          return;
+        }
         settingsScreen.openOptionDialog({
           title: "Scan Failed",
           message: error?.message || "LAN discovery failed.",
-          options: [{ id: "ok", label: "Close" }],
-          selectedId: "ok",
+          options: [
+            { id: "manual", label: "Enter Phone IP Manually" },
+            { id: "close", label: "Close" }
+          ],
+          selectedId: "manual",
           returnFocusKey: "playback:relayScanAndPair",
-          onSelect: () => true
+          onSelect: (option) => {
+            if (option.id === "manual") {
+              openManualIpDialog();
+              return false;
+            }
+            return true;
+          }
         });
+        rerender();
       });
+  };
+
+  settingsScreen.actionMap.set("playback:relayScanAndPair", () => {
+    startLanScan();
   });
 
   const pairedPhones = RelaySettingsStore.get().pairedPhones || [];
@@ -373,7 +521,7 @@ export function registerNuvioRelaySettingsActions(context, model) {
     settingsScreen.actionMap.set(`playback:relayPhone:${phone.deviceId}`, () => {
       settingsScreen.openOptionDialog({
         title: phone.name || phone.deviceId,
-        message: `${phone.lastIp || "Unknown"}:${phone.port || 8765} · Priority ${phone.priority}`,
+        message: `${phone.lastIp || "Unknown"}:${phone.port || DEFAULT_RELAY_PORT} · Priority ${phone.priority}`,
         options: [
           { id: "priority-0", label: "Set Highest Priority (0)" },
           { id: "priority-1", label: "Set Priority 1" },
@@ -399,6 +547,16 @@ export function registerNuvioRelaySettingsActions(context, model) {
   });
 
   settingsScreen.actionMap.set("playback:relayLanSpeedTest", () => {
+    settingsScreen.openOptionDialog({
+      title: "Running LAN Speed Test…",
+      message: "Finding paired phone and measuring Phone ↔ TV throughput.",
+      options: [{ id: "close", label: "Close" }],
+      selectedId: "close",
+      returnFocusKey: "playback:relayLanSpeedTest",
+      onSelect: () => true
+    });
+    rerender();
+
     void findReadyPairedPhone()
       .then(async (discovery) => {
         const phone = discovery?.selected;
@@ -411,11 +569,11 @@ export function registerNuvioRelaySettingsActions(context, model) {
             returnFocusKey: "playback:relayLanSpeedTest",
             onSelect: () => true
           });
+          rerender();
           return;
         }
         const result = await runLanSpeedTest(phone);
         RelayPlaybackCoordinator.recordLanSpeedResult(result);
-        rerender();
         settingsScreen.openOptionDialog({
           title: "LAN Speed Test Complete",
           message: `${phone.name}: ${result.downloadMbps} Mbps · RTT ${result.rttMs} ms · ${result.readiness}`,
@@ -424,6 +582,7 @@ export function registerNuvioRelaySettingsActions(context, model) {
           returnFocusKey: "playback:relayLanSpeedTest",
           onSelect: () => true
         });
+        rerender();
       })
       .catch((error) => {
         settingsScreen.openOptionDialog({
@@ -434,6 +593,7 @@ export function registerNuvioRelaySettingsActions(context, model) {
           returnFocusKey: "playback:relayLanSpeedTest",
           onSelect: () => true
         });
+        rerender();
       });
   });
 
