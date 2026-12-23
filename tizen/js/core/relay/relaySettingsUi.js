@@ -561,9 +561,13 @@ export function registerNuvioRelaySettingsActions(context) {
       .then(async (discovery) => {
         const phone = discovery?.selected;
         if (!phone) {
+          const saved = RelaySettingsStore.get().pairedPhones || [];
+          const message = saved.length
+            ? `Saved phone(s) did not respond: ${saved.map((p) => `${p.name} (${p.lastIp}:${p.port || DEFAULT_RELAY_PORT})`).join(", ")}. Check that Nuvio Relay is Running on the same Wi-Fi.`
+            : "No paired phone saved on this TV yet. Run Scan LAN & Pair Phone first.";
           settingsScreen.openOptionDialog({
             title: "No Paired Phone Online",
-            message: "Bring a paired Android phone online before running the LAN speed test.",
+            message,
             options: [{ id: "ok", label: "Close" }],
             selectedId: "ok",
             returnFocusKey: "playback:relayLanSpeedTest",

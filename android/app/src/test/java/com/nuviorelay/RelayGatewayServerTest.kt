@@ -330,7 +330,8 @@ class RelayGatewayServerTest {
         headers: Map<String, String> = emptyMap(),
         body: String? = null
     ): Resp {
-        val conn = (URL("${baseUrl()}$path").openConnection() as HttpURLConnection).apply {
+        val targetUrl = if (path.startsWith("http://") || path.startsWith("https://")) path else "${baseUrl()}$path"
+        val conn = (URL(targetUrl).openConnection() as HttpURLConnection).apply {
             requestMethod = method
             connectTimeout = 5_000
             readTimeout = 5_000

@@ -224,3 +224,26 @@ test("releaseActiveTorrent calls dropTorrent on owning phone and clears session"
   assert.equal(droppedHash, SAMPLE_HASH);
   assert.equal(coordinator.getActiveSession(), null);
 });
+
+test("relative /stream/... URLs resolve to absolute http:// phone URLs", async () => {
+  const coordinator = createRelayPlaybackCoordinator();
+  const store = makeStore();
+  const res = await coordinator.resolveTorrentStream(
+    { infoHash: SAMPLE_HASH, fileIdx: 1 },
+    {},
+    {
+      store,
+      findReadyPairedPhone: async () => ({
+        selected: { deviceId: "p1", name: "Infinix", lastIp: "192.168.1.128", port: 8765, token: "tok" }
+      }),
+      prepareTorrent: async () => ({
+        streamUrl: `/stream/ephemeral123/${SAMPLE_HASH}/1/sample.mkv`,
+        fileIdx: 1
+      })
+    }
+  );
+  assert.equal(res.action, "resolved");
+  assert.equal(res.stream.url, `http://192.168.1.128:8765/stream/ephemeral123/${SAMPLE_HASH}/1/sample.mkv`);
+  assert.equal(coordinator.getActiveSession().playbackUrl, res.stream.url);
+  assert.equal(coordinator.getActiveSession().streamToken, "ephemeral123");
+});

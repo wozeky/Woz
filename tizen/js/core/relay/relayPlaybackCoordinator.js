@@ -130,8 +130,25 @@ function extractStreamToken(streamUrl = "") {
   return match ? match[1] : "";
 }
 
+function resolveAbsoluteStreamUrl(rawUrl = "", phone = {}) {
+  const value = String(rawUrl || "").trim();
+  if (!value) {
+    return "";
+  }
+  if (/^https?:\/\//i.test(value)) {
+    return value;
+  }
+  const host = String(phone?.lastIp || phone?.ip || "").trim();
+  const port = Number(phone?.port) > 0 ? Number(phone.port) : 8765;
+  if (!host) {
+    return value;
+  }
+  const path = value.startsWith("/") ? value : `/${value}`;
+  return `http://${host}:${port}${path}`;
+}
+
 function buildRelayResolvedStream(stream, phone, prepared, infoHash, fallbackFileIdx) {
-  const playbackUrl = String(prepared?.streamUrl || prepared?.playbackUrl || "").trim();
+  const playbackUrl = resolveAbsoluteStreamUrl(prepared?.streamUrl || prepared?.playbackUrl || "", phone);
   const resolvedFileIdx = Number.isFinite(Number(prepared?.fileIdx))
     ? Number(prepared.fileIdx)
     : Number.isFinite(Number(fallbackFileIdx))
@@ -201,7 +218,7 @@ export function createRelayPlaybackCoordinator() {
       return false;
     }
     try {
-      const ping = await pingImpl(phone.lastIp, phone.port || 8765, { timeoutMs: 500, fetchImpl });
+      const ping = await pingImpl(phone.lastIp, phone.port || 8765, { timeoutMs: 1500, fetchImpl });
       if (!ping) {
         return false;
       }
@@ -210,7 +227,7 @@ export function createRelayPlaybackCoordinator() {
       }
       if (phone.token && typeof statusImpl === "function") {
         try {
-          const status = await statusImpl(phone, { timeoutMs: 900, fetchImpl });
+          const status = await statusImpl(phone, { timeoutMs: 2000, fetchImpl });
           lastPhoneStatus = status;
           if (activeSession && activeSession.phone?.deviceId === phone.deviceId) {
             activeSession.lastStatus = status;
@@ -345,8 +362,8 @@ export function createRelayPlaybackCoordinator() {
           phone: { ...selectedPhone },
           infoHash: resolvedStream.infoHash,
           fileIdx: resolvedStream.fileIdx,
-          streamToken: extractStreamToken(streamUrl),
-          playbackUrl: streamUrl,
+          streamToken: extractStreamToken(resolvedStream.url),
+          playbackUrl: resolvedStream.url,
           startedAt: Date.now(),
           lastStatus: selectedPhone.status || lastPhoneStatus || null
         };
@@ -437,8 +454,8 @@ export function createRelayPlaybackCoordinator() {
           phone: { ...backupPhone },
           infoHash: resolvedStream.infoHash,
           fileIdx: resolvedStream.fileIdx,
-          streamToken: extractStreamToken(streamUrl),
-          playbackUrl: streamUrl,
+          streamToken: extractStreamToken(resolvedStream.url),
+          playbackUrl: resolvedStream.url,
           startedAt: Date.now(),
           lastStatus: backupPhone.status || lastPhoneStatus || null
         };

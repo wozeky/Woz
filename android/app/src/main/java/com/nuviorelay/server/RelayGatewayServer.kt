@@ -292,7 +292,7 @@ class RelayGatewayServer(
             }
 
             method == "POST" && path == "/api/v1/torrents/prepare" -> {
-                handlePrepareTorrent(bodyBytes, pairedDevice.tvId, output)
+                handlePrepareTorrent(bodyBytes, pairedDevice.tvId, headers["host"], output)
             }
 
             method == "GET" && path == "/api/v1/torrents/stat" -> {
@@ -456,7 +456,7 @@ class RelayGatewayServer(
         sendJson(output, 200, "OK", obj)
     }
 
-    private fun handlePrepareTorrent(bodyBytes: ByteArray, tvId: String, output: OutputStream) {
+    private fun handlePrepareTorrent(bodyBytes: ByteArray, tvId: String, hostHeader: String?, output: OutputStream) {
         if (!engineBackend.isReady()) {
             sendJson(output, 503, "Service Unavailable", jsonError("TorrServer engine is not ready"))
             return
@@ -518,11 +518,13 @@ class RelayGatewayServer(
         val streamTokenEntry = securityManager.streamTokens.mint(infoHash, fileIdx, tvId)
         val encodedName = TorrServerClient.encodePathSegment(fileName)
         val streamPath = "/stream/${streamTokenEntry.token}/$infoHash/$fileIdx/$encodedName"
+        val cleanHost = hostHeader?.trim()?.takeIf { it.isNotEmpty() }
+        val streamUrl = if (cleanHost != null) "http://$cleanHost$streamPath" else streamPath
 
         val audioProbe = probeUpstreamHeader(infoHash, fileIdx, fileName)
 
         val response = JSONObject().apply {
-            put("streamUrl", streamPath)
+            put("streamUrl", streamUrl)
             put("streamToken", streamTokenEntry.token)
             put("infoHash", infoHash)
             put("fileIdx", fileIdx)

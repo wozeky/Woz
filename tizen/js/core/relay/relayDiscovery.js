@@ -167,8 +167,8 @@ async function probePairedCandidate(pairedPhone, ip, port, { timeoutMs, fetchImp
 export async function findReadyPairedPhone({
   excludeDeviceIds = [],
   allowSubnetScan = true,
-  pingTimeoutMs = 450,
-  scanTimeoutMs = 600,
+  pingTimeoutMs = 1200,
+  scanTimeoutMs = 800,
   concurrency = 24,
   subnetPrefix = "",
   fetchImpl,
