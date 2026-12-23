@@ -35,6 +35,8 @@ Aşağıdaki özellikler **fiziksel hedef donanımlarda henüz doğrulanmamışt
 | Tizen Script Tests | `cd tizen && node --test "scripts/test-*.{mjs,cjs}"` | **PASS** | Upstream `vega/src/lifecycle.test.mjs` excluded (missing separate `@noble/ciphers/aes.js` vega dep); all Tizen/script tests passed |
 | Tizen Unsigned WGT Packaging | `cd tizen && npm run package:tizen` | **PASS** | `tizen/NuvioTV001_1.8.1.wgt` → staged as `dist/NuvioTVSmart-NuvioRelay-unsigned.wgt` (`18,132,525` B, ~18M, unsigned) |
 | Cross-stack E2E Relay Stream Test | `node scripts/test-e2e-relay-stream.mjs` | **PASS** | **10/10 checks passed** (discovery, 401 guard, PIN/poll pair, Range `206`/seek SHA-256, TrueHD→E-AC-3 selection, separated risk warnings, speedtest, failover, redaction, drop invalidation) |
+| GitHub Actions — Android CI | Run [`51415886358`](https://github.com/wozeky/Woz/actions/runs/51415886358) | **PASS** | `4m 07s` — SDK 36, TorrServer SHA-256 + 16 KB ELF, unit tests, debug/release APK, APK 16 KB ELF, artifact upload |
+| GitHub Actions — Tizen CI | Run [`51415710235`](https://github.com/wozeky/Woz/actions/runs/51415710235) | **PASS** | `3m 37s` — ESLint, build, Tizen/Relay unit tests, unsigned WGT packaging, artifact upload |
 
 ---
 

@@ -30,7 +30,8 @@ Son güncelleme: 2026-12-23
 - [x] GitHub Actions CI/CD workflow'ları (`android-ci.yml`, `tizen-ci.yml`, `release.yml`)
 - [x] Çapraz yığın (Tizen JS ↔ HTTP Range Gateway) E2E test ve açık lisanslı CC0 medya fixture doğrulaması
 - [x] Mimari, araştırma, API, Türkçe kurulum rehberi (WGT DUID imzalama notuyla) ve test sonuçları belgeleri
-- [ ] GitHub Release (push + CI doğrulaması + `v1.0.0` release yayını sürüyor)
+- [x] GitHub Actions CI yeşil: Android CI (`51415886358`, 4m07s) ve Tizen CI (`51415710235`, 3m37s)
+- [ ] GitHub Release (`v1.0.0` yayını doğrulanıyor)
 - [ ] İleri aşama (tasarım notu, bu sürümde yok): yalnızca uyumsuz sesin dönüştürülmesi ve otomatik güncelleme kontrolü
 
 ## Doğrulama Notu
