@@ -18,7 +18,7 @@
     "lint": "eslint js scripts vega/companion vega/src eslint.config.mjs --max-warnings 0",
     "package:vega": "npm run build && node scripts/stage-vega.mjs && npm --prefix vega run build",
     "package:vega:simulator": "npm run build && node scripts/stage-vega.mjs && npm --prefix vega run build:simulator",
-    "package:tizen": "npm run build && node ./scripts/package-tizen.mjs",
+    "package:tizen": "npm run build && node ./scripts/fetch-upstream-env.mjs && node ./scripts/package-tizen.mjs",
     "package:tizen:store": "npm run build && node ./scripts/package-tizen.mjs --store",
     "package:webos": "npm run build && node ./scripts/package-webos.mjs",
     "package:webos:720": "npm run build && node ./scripts/package-webos.mjs --resolution=1280x720",
