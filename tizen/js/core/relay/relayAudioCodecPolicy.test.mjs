@@ -1,0 +1,92 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  evaluatePlaybackRisks,
+  isTrackCompatibleWithTizenAvPlay,
+  selectBestCompatibleAudioTrack
+} from "./relayAudioCodecPolicy.js";
+
+test("isTrackCompatibleWithTizenAvPlay classifies native-safe and unsupported codecs accurately", () => {
+  assert.equal(isTrackCompatibleWithTizenAvPlay({ codec: "ac3" }).compatible, true);
+  assert.equal(isTrackCompatibleWithTizenAvPlay({ codec: "ac3" }).risk, "safe");
+  assert.equal(isTrackCompatibleWithTizenAvPlay({ codec: "eac3" }).compatible, true);
+  assert.equal(isTrackCompatibleWithTizenAvPlay({ codec: "e-ac-3-joc" }).codec, "E-AC-3-JOC");
+  assert.equal(isTrackCompatibleWithTizenAvPlay({ codec: "aac" }).compatible, true);
+  assert.equal(isTrackCompatibleWithTizenAvPlay({ codec: "opus" }).compatible, true);
+  assert.equal(isTrackCompatibleWithTizenAvPlay({ codec: "flac" }).compatible, true);
+
+  assert.equal(isTrackCompatibleWithTizenAvPlay({ codec: "truehd atmos" }).compatible, false);
+  assert.equal(isTrackCompatibleWithTizenAvPlay({ codec: "truehd" }).risk, "unsupported");
+  assert.equal(isTrackCompatibleWithTizenAvPlay({ codec: "dts-hd" }).compatible, false);
+  assert.equal(isTrackCompatibleWithTizenAvPlay({ codec: "dts" }).risk, "unsupported");
+  assert.equal(isTrackCompatibleWithTizenAvPlay({ codec: "dts express" }).compatible, false);
+  assert.equal(isTrackCompatibleWithTizenAvPlay({ codec: "mlp" }).compatible, false);
+
+  assert.equal(isTrackCompatibleWithTizenAvPlay({}).risk, "unknown");
+});
+
+test("selectBestCompatibleAudioTrack replaces TrueHD/DTS with preferred-language compatible track", () => {
+  const tracks = [
+    { id: "t0", language: "en", codec: "TrueHD Atmos" },
+    { id: "t1", language: "en", codec: "DTS-HD" },
+    { id: "t2", language: "tr", codec: "E-AC-3" },
+    { id: "t3", language: "en", codec: "AC-3" },
+    { id: "t4", language: "en", codec: "AAC" }
+  ];
+  const enPick = selectBestCompatibleAudioTrack(tracks, "eng");
+  assert.equal(enPick.id, "t3");
+
+  const trPick = selectBestCompatibleAudioTrack(tracks, "tr-TR");
+  assert.equal(trPick.id, "t2");
+
+  const bestQualityPick = selectBestCompatibleAudioTrack(tracks, "");
+  assert.equal(bestQualityPick.id, "t2");
+});
+
+test("selectBestCompatibleAudioTrack returns null when no compatible track exists", () => {
+  const tracks = [
+    { id: "t0", language: "en", codec: "TrueHD Atmos" },
+    { id: "t1", language: "en", codec: "DTS-HD" }
+  ];
+  assert.equal(selectBestCompatibleAudioTrack(tracks, "en"), null);
+});
+
+test("evaluatePlaybackRisks cleanly separates Codec, Torrent Swarm, LAN, and 4K REMUX risks", () => {
+  const risks = evaluatePlaybackRisks({
+    stream: {
+      name: "Movie 2160p UHD BluRay REMUX HEVC",
+      fileSizeBytes: 55 * 1024 * 1024 * 1024,
+      durationSeconds: 7200
+    },
+    audioTracks: [
+      { id: "a0", language: "en", codec: "TrueHD Atmos", selected: true },
+      { id: "a1", language: "en", codec: "AC-3", selected: false }
+    ],
+    torrentStat: { downloadMbps: 22.5 },
+    lanSpeedMbps: 48
+  });
+
+  const categories = risks.map((entry) => entry.category).sort();
+  assert.deepEqual(categories, [
+    "CODEC_AUDIO_UNSUPPORTED",
+    "HIGH_BITRATE_REMUX",
+    "LAN_BOTTLENECK",
+    "TORRENT_SWARM_SLOW"
+  ]);
+
+  const codecRisk = risks.find((r) => r.category === "CODEC_AUDIO_UNSUPPORTED");
+  assert.equal(codecRisk.severity, "warning"); // AC-3 fallback exists
+
+  const lanRisk = risks.find((r) => r.category === "LAN_BOTTLENECK");
+  assert.equal(lanRisk.severity, "critical");
+});
+
+test("evaluatePlaybackRisks emits no warnings for healthy low-bitrate compatible stream", () => {
+  const risks = evaluatePlaybackRisks({
+    stream: { name: "Show 1080p WEB-DL", fileSizeBytes: 2 * 1024 * 1024 * 1024, durationSeconds: 3600 },
+    audioTracks: [{ id: "a0", language: "en", codec: "E-AC-3", selected: true }],
+    torrentStat: { downloadMbps: 40 },
+    lanSpeedMbps: 180
+  });
+  assert.deepEqual(risks, []);
+});

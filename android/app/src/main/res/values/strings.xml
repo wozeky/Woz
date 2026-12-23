@@ -1,0 +1,120 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Nuvio Relay</string>
+    <string name="tile_label">Nuvio Relay</string>
+    <string name="notif_channel_name">Relay Service</string>
+    <string name="notif_channel_desc">Shows live status and controls while Nuvio Relay is running on your local Wi-Fi.</string>
+    <string name="notif_title_running">Nuvio Relay is running</string>
+    <string name="notif_title_starting">Starting Nuvio Relay…</string>
+    <string name="notif_title_stopping">Stopping Nuvio Relay…</string>
+    <string name="notif_action_stop">Stop</string>
+
+    <!-- Tabs -->
+    <string name="tab_dashboard">Dashboard</string>
+    <string name="tab_profiles">Profiles</string>
+    <string name="tab_devices">Devices</string>
+    <string name="tab_diagnostics">Diagnostics</string>
+
+    <!-- Dashboard -->
+    <string name="status_running">RUNNING</string>
+    <string name="status_starting">STARTING</string>
+    <string name="status_stopped">STOPPED</string>
+    <string name="status_error">ERROR</string>
+    <string name="btn_start_relay">Start Relay</string>
+    <string name="btn_stop_relay">Stop Relay</string>
+    <string name="label_lan_address">LAN Address</string>
+    <string name="label_no_lan">No private Wi-Fi/Ethernet IP</string>
+    <string name="label_mobile_data_warning">Mobile data active — Relay blocked to protect your data plan.</string>
+    <string name="label_download">Download</string>
+    <string name="label_upload">Upload</string>
+    <string name="label_peers_seeds">Seeds / Peers</string>
+    <string name="label_cache_fill">RAM Cache</string>
+    <string name="label_temperature">Battery Temp</string>
+    <string name="label_active_streams">Active Streams</string>
+    <string name="label_lan_throughput">LAN Stream</string>
+    <string name="label_engine_status">TorrServer Engine</string>
+    <string name="label_engine_ready">Ready (127.0.0.1:%1$d)</string>
+    <string name="label_engine_offline">Offline</string>
+    <string name="label_idle_remaining">Idle shutdown in %1$s</string>
+    <string name="label_uptime">Uptime</string>
+    <string name="label_device_name">Device Name</string>
+    <string name="label_language">Language</string>
+    <string name="lang_system">System</string>
+    <string name="lang_en">English</string>
+    <string name="lang_tr">Türkçe</string>
+    <string name="msg_copied">Copied to clipboard</string>
+    <string name="btn_copy">Copy</string>
+    <string name="btn_dismiss">Dismiss</string>
+    <string name="label_thermal_ok">Normal</string>
+    <string name="label_thermal_light">Warm</string>
+    <string name="label_thermal_moderate">Moderate</string>
+    <string name="label_thermal_severe">Hot — Consider ECO</string>
+    <string name="label_thermal_critical">Critical</string>
+    <string name="label_notification_permission">Notification permission is recommended so Android keeps the relay visible.</string>
+    <string name="btn_grant_permission">Grant</string>
+
+    <!-- Profiles -->
+    <string name="profile_eco">ECO</string>
+    <string name="profile_eco_desc">96 MB RAM · Low heat &amp; battery · 1080p</string>
+    <string name="profile_balanced">BALANCED</string>
+    <string name="profile_balanced_desc">192 MB RAM · Great for 1080p &amp; 4K HDR</string>
+    <string name="profile_remux_4k">4K REMUX</string>
+    <string name="profile_remux_4k_desc">384 MB RAM · Max stability for high bitrate</string>
+    <string name="profile_custom">CUSTOM</string>
+    <string name="profile_custom_desc">Fine-tune cache, read-ahead &amp; connections</string>
+    <string name="label_cache_size_mb">Cache Size (%1$d MB)</string>
+    <string name="label_read_ahead">Read-Ahead (%1$d%%)</string>
+    <string name="label_preload">Preload (%1$d%%)</string>
+    <string name="label_connections">Connections Limit (%1$d)</string>
+    <string name="label_disk_cache">Use Disk Cache (Optional)</string>
+    <string name="label_disk_cache_desc">Keep disabled to protect flash storage and maximize speed.</string>
+    <string name="label_remove_on_drop">Clear Cache on Drop</string>
+    <string name="label_mobile_guard">Block on Mobile Data</string>
+    <string name="label_mobile_guard_desc">Automatically stops relay if Wi-Fi disconnects.</string>
+    <string name="label_enable_upload">Enable Seeding / Upload</string>
+    <string name="label_upload_limit">Upload Limit (KB/s, 0 = unlimited)</string>
+    <string name="label_idle_timeout">Idle Auto-Shutdown</string>
+    <string name="idle_off">Off</string>
+    <string name="idle_15m">15m</string>
+    <string name="idle_30m">30m</string>
+    <string name="idle_60m">60m</string>
+    <string name="btn_apply_profile">Apply &amp; Save</string>
+    <string name="btn_clear_disk_cache">Clear Cache</string>
+    <string name="msg_profile_saved">Profile applied</string>
+    <string name="msg_cache_cleared">TorrServer cache directory cleared</string>
+
+    <!-- Devices -->
+    <string name="section_pairing_pin">6-Digit Pairing PIN</string>
+    <string name="pairing_pin_desc">Enter this PIN on your Samsung TV inside Nuvio settings.</string>
+    <string name="btn_generate_pin">Generate PIN</string>
+    <string name="label_pin_expires">Expires in %1$ds</string>
+    <string name="label_pin_locked">Too many failed attempts. Locked for %1$ds.</string>
+    <string name="section_pending_requests">Pending Requests</string>
+    <string name="no_pending_requests">No pending TV requests.</string>
+    <string name="btn_approve">Approve</string>
+    <string name="btn_reject">Reject</string>
+    <string name="section_paired_tvs">Paired TVs</string>
+    <string name="no_paired_tvs">No paired TVs yet.</string>
+    <string name="btn_revoke">Revoke</string>
+    <string name="label_paired_at">Paired: %1$s</string>
+    <string name="label_last_seen">Last seen: %1$s</string>
+    <string name="label_device_id">Phone ID: %1$s</string>
+
+    <!-- Diagnostics -->
+    <string name="section_battery_guide">Android 16 &amp; Infinix / XOS Background Guide</string>
+    <string name="battery_step_1">1. Set Battery Optimization to "Unrestricted" for Nuvio Relay.</string>
+    <string name="battery_step_2">2. XOS / HiOS: Phone Master → Power Marathon → disable auto-freeze for Nuvio Relay.</string>
+    <string name="battery_step_3">3. Enable Auto-Start / Background Running in App Management.</string>
+    <string name="battery_step_4">4. Keep the app pinned (locked) in Recents during 4K movies.</string>
+    <string name="btn_ignore_battery">Battery Optimization</string>
+    <string name="btn_app_settings">App Settings</string>
+    <string name="section_system_stats">System Snapshot</string>
+    <string name="label_ram_usage">App / System RAM</string>
+    <string name="label_engine_restarts">Engine Restarts</string>
+    <string name="section_live_logs">Live Logs (Secrets Redacted)</string>
+    <string name="btn_export_txt">Export TXT</string>
+    <string name="btn_export_json">Export JSON</string>
+    <string name="btn_clear_logs">Clear</string>
+    <string name="no_logs">No diagnostic events yet.</string>
+    <string name="msg_export_error">Could not export report</string>
+</resources>

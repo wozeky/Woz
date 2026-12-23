@@ -1,0 +1,235 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Tag name for the release (only used if manually dispatched on a non-tag ref)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    name: Build & Verify Android APKs
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      signed: ${{ steps.signing.outputs.signed }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install required Android SDK components
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager --install "platform-tools" "platforms;android-36" "build-tools;36.0.0" || \
+            sdkmanager --install "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Cache TorrServer binary
+        uses: actions/cache@v4
+        with:
+          path: android/app/src/main/jniLibs/arm64-v8a/libtorrserver.so
+          key: torrserver-MatriX.152-168045641261c30cef6ce035ad0d14cda74b143f242f844a0733b04680401522
+
+      - name: Fetch and verify pinned TorrServer binary (16 KB ELF)
+        run: |
+          chmod +x android/scripts/fetch-torrserver.sh
+          bash android/scripts/fetch-torrserver.sh
+
+      - name: Set up Gradle with cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode optional release keystore from secrets
+        id: signing
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [[ -n "${KEYSTORE_B64}" && -n "${KEYSTORE_PASSWORD}" && -n "${KEY_ALIAS}" && -n "${KEY_PASSWORD}" ]]; then
+            echo "${KEYSTORE_B64}" | base64 --decode > "${RUNNER_TEMP}/release.keystore"
+            echo "signed=true" >> "${GITHUB_OUTPUT}"
+            echo "NUVIO_KEYSTORE_PATH=${RUNNER_TEMP}/release.keystore" >> "${GITHUB_ENV}"
+            echo "NUVIO_KEYSTORE_PASSWORD=${KEYSTORE_PASSWORD}" >> "${GITHUB_ENV}"
+            echo "NUVIO_KEY_ALIAS=${KEY_ALIAS}" >> "${GITHUB_ENV}"
+            echo "NUVIO_KEY_PASSWORD=${KEY_PASSWORD}" >> "${GITHUB_ENV}"
+          else
+            echo "signed=false" >> "${GITHUB_OUTPUT}"
+            echo "::notice::Android signing secrets not configured; release APK will use debug-signed fallback if supported by Gradle."
+          fi
+
+      - name: Test and build Android APKs
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon testDebugUnitTest assembleDebug assembleRelease
+
+      - name: Verify 16 KB ELF alignment on built APKs
+        run: |
+          mapfile -t APKS < <(find android/app/build/outputs/apk -type f -name '*.apk' | sort)
+          if [[ "${#APKS[@]}" -eq 0 ]]; then
+            echo "::error::No APK files found under android/app/build/outputs/apk"
+            exit 1
+          fi
+          for apk in "${APKS[@]}"; do
+            python3 android/scripts/verify-16kb-elf.py "${apk}"
+          done
+
+      - name: Stage Android APKs
+        run: |
+          mkdir -p dist/release-assets
+          find android/app/build/outputs/apk -type f -name '*.apk' -exec cp {} dist/release-assets/ \;
+          ls -lh dist/release-assets/
+
+      - name: Upload staged Android assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android-apks
+          path: dist/release-assets/*.apk
+          retention-days: 7
+          if-no-files-found: error
+
+  build-tizen:
+    name: Build & Test Unsigned Tizen WGT
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: tizen/package-lock.json
+
+      - name: Install dependencies
+        working-directory: tizen
+        run: npm ci
+
+      - name: Run ESLint
+        working-directory: tizen
+        run: npm run lint
+
+      - name: Build and run Tizen unit tests
+        working-directory: tizen
+        run: |
+          npm run build
+          node --test "js/**/*.test.mjs" "scripts/test-*.{mjs,cjs}"
+
+      - name: Package unsigned Tizen WGT
+        working-directory: tizen
+        run: npm run package:tizen
+
+      - name: Stage unsigned Tizen WGT
+        run: |
+          mkdir -p dist/release-assets
+          WGT_SOURCE="$(find tizen -maxdepth 1 -type f -name '*.wgt' | sort | head -n 1)"
+          if [[ -z "${WGT_SOURCE}" ]]; then
+            echo "::error::No .wgt output found in tizen/ after npm run package:tizen"
+            exit 1
+          fi
+          cp "${WGT_SOURCE}" dist/release-assets/NuvioTVSmart-NuvioRelay-unsigned.wgt
+          ls -lh dist/release-assets/NuvioTVSmart-NuvioRelay-unsigned.wgt
+
+      - name: Run optional cross-stack E2E relay stream test
+        run: |
+          if [[ -f scripts/test-e2e-relay-stream.mjs ]]; then
+            node scripts/test-e2e-relay-stream.mjs
+          else
+            echo "scripts/test-e2e-relay-stream.mjs not present; skipping E2E check."
+          fi
+
+      - name: Upload staged Tizen asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-tizen-wgt
+          path: dist/release-assets/NuvioTVSmart-NuvioRelay-unsigned.wgt
+          retention-days: 7
+          if-no-files-found: error
+
+  publish-release:
+    name: Create GitHub Release
+    needs: [build-android, build-tizen]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.tag_name != ''
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Android artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-android-apks
+          path: dist/release-assets
+
+      - name: Download Tizen artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-tizen-wgt
+          path: dist/release-assets
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist/release-assets
+        run: |
+          ls -lh
+          sha256sum *.apk *-unsigned.wgt > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Generate release notes
+        env:
+          ANDROID_SIGNED: ${{ needs.build-android.outputs.signed }}
+        run: |
+          if [[ "${ANDROID_SIGNED}" == "true" ]]; then
+            SIGNING_LINE="- **Android APK signing:** Release APK signed using repository signing secrets."
+          else
+            SIGNING_LINE="- **Android APK signing:** Release signing secrets were not configured; any \`release\` APK uses Gradle debug-signed fallback (for testing/sideloading only)."
+          fi
+          cat <<EOF > dist/RELEASE_NOTES.md
+          ## Nuvio Relay Release
+
+          ### Pinned Upstreams (GPL-3.0)
+          - **NuvioTVSmart:** \`1.8.1\` (commit \`b7055e80328d8dab83e146dd1f697e84b248d6e5\`)
+          - **TorrServer:** \`MatriX.152\` (\`TorrServer-android-arm64\`, SHA-256 \`168045641261c30cef6ce035ad0d14cda74b143f242f844a0733b04680401522\`, 16 KB ELF verified)
+
+          ### Assets
+          - Android ARM64 APKs (\`*.apk\`, verified 16 KB ELF page-size alignment for Android 16)
+          - Tizen Web Widget (\`NuvioTVSmart-NuvioRelay-unsigned.wgt\`)
+          - \`SHA256SUMS.txt\`
+
+          ### Important Notes
+          ${SIGNING_LINE}
+          - **Samsung Tizen WGT DUID Signing Requirement:** \`NuvioTVSmart-NuvioRelay-unsigned.wgt\` is **unsigned** and **cannot be installed directly on a Samsung Tizen TV** (including One UI Tizen 10). Before installing, you must sign it with a Samsung Author and Distributor certificate bound to your TV's DUID using a phone-only tool (e.g., \`Apps2Samsung\`, Developer Mode \`12345\`) or Tizen Studio/CLI on a PC. See [\`docs/KURULUM_REHBERI.md\`](https://github.com/wozeky/Woz/blob/main/docs/KURULUM_REHBERI.md) for verified instructions and limitations.
+          - **Verification Status:** Physical device tests (Infinix GT 20 Pro / XOS, Samsung One UI Tizen 10 AVPlay, TP-Link EX520v Wi-Fi) are tracked honestly in \`docs/TEST_RESULTS.md\`.
+          EOF
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag_name || github.ref_name }}
+          body_path: dist/RELEASE_NOTES.md
+          generate_release_notes: true
+          files: |
+            dist/release-assets/*.apk
+            dist/release-assets/*-unsigned.wgt
+            dist/release-assets/SHA256SUMS.txt

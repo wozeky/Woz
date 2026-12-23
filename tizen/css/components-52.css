@@ -1,0 +1,484 @@
+.seeall-shell {
+  width: 100vw;
+  height: var(--app-screen-height, 100vh);
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+  padding: 24px 48px 32px;
+  box-sizing: border-box;
+  background: var(--bg-color);
+  color: var(--text-color);
+  scroll-padding-top: 18px;
+  scroll-padding-bottom: 18px;
+}
+
+.seeall-shell::-webkit-scrollbar {
+  display: none;
+}
+
+.seeall-header {
+  margin-bottom: 24px;
+}
+
+.seeall-title {
+  margin: 0;
+  font-size: 56px;
+  line-height: 1.08;
+  color: var(--text-color);
+}
+
+.seeall-subtitle {
+  margin-top: 6px;
+  font-size: 20px;
+  line-height: 1.25;
+  color: var(--text-secondary);
+}
+
+.seeall-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(248px, 1fr));
+  gap: 20px 16px;
+  align-items: start;
+}
+
+.seeall-card {
+  width: 248px;
+  border-radius: 12px;
+  background: transparent;
+  border: none;
+  justify-self: start;
+  overflow: visible;
+  scroll-margin-block: 12px;
+}
+
+.seeall-card.focused {
+  transform: none;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.seeall-card-poster-wrap {
+  position: relative;
+  width: 100%;
+  height: 372px;
+  border: 2px solid transparent;
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--card-bg);
+  margin-bottom: 8px;
+  transition:
+    border-color 120ms ease,
+    box-shadow 120ms ease,
+    background-color 120ms ease;
+}
+
+.seeall-card.focused .seeall-card-poster-wrap {
+  border-color: var(--secondary-color);
+  box-shadow: 0 0 0 2px var(--secondary-color);
+  background-color: var(--focus-bg);
+}
+
+.seeall-card-poster,
+.seeall-card-poster-image {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.seeall-card-poster {
+  background: var(--card-bg);
+}
+
+.seeall-card-poster-image {
+  object-fit: cover;
+}
+
+.seeall-card-title {
+  width: 100%;
+  font-size: 28px;
+  font-weight: 500;
+  line-height: 1.2;
+  color: var(--text-color);
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
+  line-clamp: 1;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 0 2px;
+}
+
+.seeall-card-year {
+  width: 100%;
+  margin-top: 4px;
+  padding: 0 2px;
+  font-size: 20px;
+  color: var(--text-secondary);
+}
+
+.seeall-card.focused .seeall-card-title {
+  color: #fff;
+}
+
+.seeall-card.focused .seeall-card-year {
+  color: rgba(255, 255, 255, 0.82);
+}
+
+.seeall-empty {
+  padding: 24px 0;
+  color: var(--text-secondary);
+  font-size: 28px;
+}
+
+.seeall-loading {
+  width: 100%;
+  padding: 18px 0 8px;
+  color: var(--text-secondary);
+  font-size: 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+
+.seeall-shell.discover-seeall-shell {
+  width: 100%;
+  height: auto;
+  min-height: 100%;
+  padding: 0;
+  box-sizing: border-box;
+  background: transparent;
+  overflow: visible;
+}
+
+/* Collection folder pages. Sizes follow Android at 2 px per dp. */
+.folder-detail-shell {
+  display: flex;
+  flex-direction: column;
+  width: 100vw;
+  height: var(--app-screen-height, 100vh);
+  padding-top: 48px;
+  box-sizing: border-box;
+  background: var(--bg-color);
+  color: var(--text-color);
+}
+
+.folder-detail-header {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  padding: 16px 96px;
+}
+
+.folder-detail-icon {
+  flex: 0 0 auto;
+  width: 64px;
+  height: 96px;
+  margin-right: 24px;
+  border-radius: 16px;
+  object-fit: fill;
+}
+
+.folder-detail-icon.is-landscape {
+  width: 128px;
+  height: 72px;
+}
+
+.folder-detail-icon.is-square {
+  width: 96px;
+}
+
+.folder-detail-emoji {
+  margin-right: 24px;
+  font-size: 56px;
+  line-height: 72px;
+}
+
+.folder-detail-title {
+  margin: 0;
+  overflow: hidden;
+  font-size: 48px;
+  font-weight: 600;
+  line-height: 64px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.folder-detail-shell .folder-detail-title {
+  flex: 0 0 auto;
+  max-width: 600px;
+}
+
+.folder-detail-tabs {
+  position: relative;
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-left: 24px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.folder-detail-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.folder-detail-tab {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  align-items: flex-start;
+  padding: 16px 32px;
+  white-space: nowrap;
+}
+
+.folder-detail-tab-type {
+  color: var(--text-tertiary);
+  font-size: 24px;
+  font-weight: 400;
+  line-height: 32px;
+  letter-spacing: 0.8px;
+}
+
+.folder-tab-content {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 32px 96px 96px;
+  box-sizing: border-box;
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+
+.folder-tab-content::-webkit-scrollbar {
+  display: none;
+}
+
+.folder-tab-content .seeall-grid {
+  grid-template-columns: repeat(auto-fill, minmax(var(--home-poster-width), 1fr));
+  gap: 32px;
+}
+
+.folder-tab-content .seeall-card,
+.folder-grid-loading {
+  width: var(--home-poster-width);
+}
+
+.folder-tab-content .seeall-card-poster-wrap {
+  height: var(--home-poster-height);
+  margin-bottom: 16px;
+  box-sizing: border-box;
+  border-radius: var(--home-poster-radius);
+}
+
+.folder-tab-content .seeall-card-title {
+  padding: 0 4px;
+  box-sizing: border-box;
+  font-size: 32px;
+  line-height: 48px;
+  letter-spacing: 0.3px;
+}
+
+.folder-tab-content .seeall-card-year {
+  overflow: hidden;
+  box-sizing: border-box;
+  padding: 0 4px;
+  font-size: 24px;
+  font-weight: 500;
+  line-height: 32px;
+  letter-spacing: 1px;
+  white-space: nowrap;
+}
+
+.folder-grid-logo {
+  position: absolute;
+  left: 20px;
+  bottom: 16px;
+  max-width: 56%;
+  max-height: 34%;
+  object-fit: contain;
+  object-position: left center;
+  filter: drop-shadow(0 4px 18px rgba(0, 0, 0, 0.48));
+}
+
+.folder-grid-loading .seeall-card-poster-wrap,
+.folder-row-status {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.folder-detail-status {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-secondary);
+  font-size: 28px;
+}
+
+.folder-detail-status[hidden] {
+  display: none;
+}
+
+/* A folder that answers at once shows no spinner. */
+.folder-detail-status.is-delayed {
+  animation: folder-status-appear 1ms linear 500ms both;
+}
+
+@keyframes folder-status-appear {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
+}
+
+.home-screen-shell.folder-detail-rows-shell {
+  --home-content-start: 96px;
+  --home-row-gap: 32px;
+  --home-track-end: 400px;
+  flex-direction: column;
+  padding-top: 48px;
+  box-sizing: border-box;
+}
+
+.home-screen-shell.folder-detail-rows-shell .home-main {
+  padding: 32px 0 96px;
+  background-color: transparent;
+}
+
+.home-screen-shell.folder-detail-rows-shell .home-row-head {
+  margin-bottom: 24px;
+}
+
+.home-screen-shell.folder-detail-rows-shell .home-poster-card:not(.is-expanded) .home-poster-frame {
+  height: var(--home-poster-height);
+  aspect-ratio: auto;
+}
+
+.home-screen-shell.folder-detail-rows-shell .home-track .home-seeall-card {
+  height: var(--home-poster-height);
+  aspect-ratio: auto;
+}
+
+.folder-detail-rows-shell .home-poster-card.is-landscape .home-poster-landscape-copy {
+  position: absolute;
+  right: 20px;
+  bottom: 16px;
+  left: 20px;
+  z-index: 2;
+  display: block;
+}
+
+.folder-row-status {
+  height: var(--home-poster-height);
+  color: var(--text-secondary);
+  font-size: 28px;
+}
+
+/* Android TV details port. The existing profile port maps Android dp/sp to this
+   1920px TV CSS viewport at 2x, so these details metrics follow the same scale:
+   section titles titleLarge 20sp, labels labelLarge 14sp, body bodyMedium 14sp,
+   captions labelMedium 12sp, title displayMedium 36sp. */
+
+.series-detail-shell {
+  --detail-safe-x: 96px;
+  --detail-episode-safe-x: 112px;
+  --detail-action-gap: 24px;
+  --detail-button-height: 96px;
+  --detail-control-size: 96px;
+  --detail-title-size: 72px;
+  --detail-section-title-size: 40px;
+  --detail-label-size: 28px;
+  --detail-body-size: 28px;
+  --detail-caption-size: 24px;
+}
+
+.detail-hero-section {
+  min-height: var(--app-screen-height, 100vh);
+  height: var(--app-screen-height, 100vh);
+  padding: 0 var(--detail-safe-x) 32px;
+}
+
+/* Android HeroSection hideSlideOffset: the button-started trailer slides the hero
+   down 140dp in 600ms while it fades; leaving the trailer snaps back. */
+.detail-trailer-manual .detail-hero-section {
+  transform: translateY(280px);
+  transition: transform 600ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.detail-hero-brand {
+  min-height: 200px;
+}
+
+.series-detail-logo {
+  width: 40%;
+  height: 200px;
+  max-width: none;
+  max-height: none;
+  padding-bottom: 32px;
+  margin-bottom: 0;
+  object-fit: contain;
+  object-position: left center;
+}
+
+.detail-trailer-autoplay .series-detail-logo {
+  width: 25%;
+  height: 120px;
+  max-width: none;
+  max-height: none;
+  padding-bottom: 48px;
+  margin-bottom: 0;
+}
+
+.series-detail-title {
+  margin-bottom: 16px;
+  font-size: var(--detail-title-size);
+}
+
+.detail-trailer-hint {
+  font-size: var(--detail-caption-size);
+}
+
+.detail-trailer-autoplay .detail-trailer-hint {
+  max-height: 48px;
+  margin-bottom: 16px;
+}
+
+.detail-hero-body {
+  padding: 8px 24px 0;
+  margin: -8px -24px 0;
+}
+
+.detail-trailer-active .detail-hero-body {
+  padding: 0;
+  margin: 0;
+}
+
+.series-detail-actions {
+  gap: var(--detail-action-gap);
+  padding: 0;
+  margin: 0 0 30px;
+}
+
+.series-primary-btn {
+  min-height: var(--detail-button-height);
+  padding: 28px 48px;
+  border-radius: 64px;
+  background: #ffffff;
+  color: #000000;
+  border-color: transparent;
+  font-size: var(--detail-label-size);
+  font-weight: 500;
+  line-height: 40px;
+  letter-spacing: 0.2px;
+  gap: 16px;
+}

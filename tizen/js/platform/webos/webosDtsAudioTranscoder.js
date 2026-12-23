@@ -1,0 +1,513 @@
+import { Platform } from "../index.js";
+import { requestWebOsCompanionService } from "./webosCompanionService.js";
+
+async function companion(method, parameters) {
+  const result = await requestWebOsCompanionService({ method, parameters });
+  const payload = result?.payload || {};
+  if (payload.returnValue === false)
+    throw new Error(String(payload.errorText || "Audio conversion unavailable"));
+  return payload;
+}
+async function localServiceBase() {
+  const health = await companion("ping", {});
+  const base = String(health.url || "").replace(/\/$/, "");
+  if (!/^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(base))
+    throw new Error("Local audio service unavailable");
+  return base;
+}
+// The service holds one session: a DTS conversion replaces this one, so a
+// return to the unconverted file opens it again.
+async function openCompatibleSource(controller, originalUrl) {
+  const base = await localServiceBase();
+  const created = await companion("audioTranscodeCreate", { url: originalUrl, compatible: true });
+  // Every audio track is FLAC or Opus: the service names a FLAC one to convert.
+  if (created.unsupportedAudio) {
+    controller.webOsUnsupportedAudioUrl = originalUrl;
+    throw new Error("Unsupported audio");
+  }
+  if (!created.id && created.trackNumber)
+    return { trackNumber: created.trackNumber, trackIndex: created.trackIndex };
+  if (!created.id || !created.path) throw new Error("Audio conversion unavailable");
+  controller.webOsCompatibleAudio = {
+    originalUrl,
+    id: created.id,
+    url: `${base}${created.path}/media.mkv`
+  };
+  return controller.webOsCompatibleAudio.url;
+}
+function playableOriginalUrl(controller, originalUrl) {
+  if (controller.webOsCompatibleAudio?.originalUrl !== originalUrl)
+    return Promise.resolve(originalUrl);
+  return openCompatibleSource(controller, originalUrl).then((result) => {
+    // No playable track remains; never hand the server's convert descriptor to the video.
+    if (typeof result === "string") return result;
+    throw new Error("Unsupported audio");
+  });
+}
+// webOS MKV playback needs the app's staged order (src -> mediaId -> load);
+// reloading the local service stream directly skips it and is refused on webOS 6.
+async function loadWebOsMkvSource(controller, url) {
+  controller.resetNativeMediaState();
+  if (
+    typeof controller.applyWebOsStagedNativeSource === "function" &&
+    typeof controller.prepareWebOsStagedNativePlayback === "function"
+  ) {
+    controller.applyWebOsStagedNativeSource(url, "native-file");
+    await controller.prepareWebOsStagedNativePlayback(null, null);
+    return;
+  }
+  controller.applyNativeSource(url, "video/x-matroska", "native-file");
+}
+function active(controller, state) {
+  return controller.webOsDtsAudioState === state && !state.cancelled;
+}
+function setBuffering(controller, state, buffering) {
+  if (!active(controller, state) || state.buffering === buffering) return;
+  state.buffering = buffering;
+  controller.emitVideoEvent("webosaudioconversionchanged", {});
+}
+function observePresentation(controller, state) {
+  const video = controller.video;
+  const waiting = () => {
+    if (!active(controller, state) || state.fallingBack) return;
+    state.presentationBaseline = video.currentTime;
+    setBuffering(controller, state, true);
+  };
+  const seeking = () => {
+    state.awaitSeeked = true;
+    waiting();
+  };
+  const seeked = () => {
+    state.awaitSeeked = false;
+    state.presentationBaseline = video.currentTime;
+    if (video.paused && video.readyState >= 3) setBuffering(controller, state, false);
+  };
+  const timeupdate = () => {
+    // webOS native playback exposes requestVideoFrameCallback without firing it.
+    // A ready decoder plus a post-seek clock advance is the existing TV contract.
+    if (!state.buffering || state.awaitSeeked || video.seeking || video.readyState < 3) return;
+    const advance = Math.abs(video.currentTime - state.presentationBaseline);
+    if (advance > 0.01 && advance < 1) setBuffering(controller, state, false);
+    state.presentationBaseline = video.currentTime;
+  };
+  const bindings = [
+    ["seeking", seeking],
+    ["seeked", seeked],
+    ["waiting", waiting],
+    ["timeupdate", timeupdate]
+  ];
+  bindings.forEach(([name, handler]) => video.addEventListener(name, handler));
+  state.stopPresentationObserver = () => {
+    bindings.forEach(([name, handler]) => video.removeEventListener(name, handler));
+  };
+}
+function close(controller, state) {
+  if (!state) return;
+  state.cancelled = true;
+  clearInterval(state.poll);
+  state.worker?.terminate();
+  state.abort?.abort();
+  state.stopPresentationObserver?.();
+  state.cancelReload?.();
+  controller.video?.removeEventListener("error", state.onVideoError, true);
+  if (state.id) void companion("audioTranscodeStop", { id: state.id }).catch(() => {});
+}
+async function reload(controller, state, url) {
+  if (!active(controller, state)) return;
+  const video = controller.video;
+  const position =
+    state.startPosition != null && !state.fallingBack
+      ? state.startPosition
+      : Math.max(
+          0,
+          video.readyState > 0 ? Number(video.currentTime) || 0 : state.lastPosition || 0
+        );
+  state.startPosition = null;
+  state.lastPosition = position;
+  state.reloadPresentation = {
+    position,
+    duration: Number(controller.getDurationSeconds?.() || video.duration || 0)
+  };
+  state.presentationBaseline = position;
+  setBuffering(controller, state, true);
+  video.muted = true;
+  await new Promise((resolve, reject) => {
+    let timer;
+    const cleanup = () => {
+      clearTimeout(timer);
+      video.removeEventListener("loadedmetadata", loaded);
+      video.removeEventListener("error", failed);
+      state.cancelReload = null;
+    };
+    const failed = () => {
+      cleanup();
+      if (active(controller, state)) video.muted = state.originalMuted;
+      reject(new Error("Audio conversion playback failed"));
+    };
+    const loaded = () => {
+      if (!active(controller, state)) return failed();
+      cleanup();
+      // The converted file only has Cues every ~10 s and LG's native player settles
+      // a plain currentTime on the preceding one (often the start). Use the exact
+      // seek, which decodes silently to the position before playback is shown.
+      let exact = false;
+      try {
+        if (position > 0) {
+          video.muted = state.originalMuted;
+          exact =
+            typeof controller.seekWebOsExactly === "function" &&
+            Boolean(controller.seekWebOsExactly(position, { paused: !state.resumePlayback }));
+          if (!exact) {
+            video.muted = true;
+            video.currentTime = position;
+          }
+        }
+      } catch (_) {}
+      state.preparing = false;
+      if (!exact) {
+        if (state.resumePlayback) {
+          if (controller.startupAudioGateActive) video.play()?.catch(() => {});
+          else controller.resume();
+        } else video.pause();
+        video.muted = state.originalMuted;
+      }
+      controller.emitVideoEvent("webosaudioconversionchanged", {});
+      resolve();
+    };
+    state.cancelReload = failed;
+    video.addEventListener("loadedmetadata", loaded);
+    video.addEventListener("error", failed);
+    timer = setTimeout(failed, 30000);
+    void loadWebOsMkvSource(controller, url)
+      .then(() => {
+        if (active(controller, state)) video.play()?.catch(() => {});
+      })
+      .catch(failed);
+  });
+}
+function select(controller, state) {
+  const converted = Boolean(state.id && !state.fallingBack);
+  const convertedIndex = converted
+    ? controller
+        .nativeAudioTrackListToArray()
+        .findIndex((track) => String(track.id) === String(state.targetIndex))
+    : -1;
+  // Persist the same native position used by HTML so Luna reapply cannot undo it.
+  const targetIndex = convertedIndex >= 0 ? convertedIndex : state.targetIndex;
+  return controller.requestConfirmedWebOsAudioTrackSelection({
+    targetTrackIndex: targetIndex,
+    selectedTrackIndex: state.selectedIndex,
+    selectionKind: state.kind,
+    applySelection: () => {
+      const tracks = controller.nativeAudioTrackListToArray();
+      // Source indices and native IDs are distinct; retain the existing HTML resolution.
+      const identifiedIndex = tracks.findIndex(
+        (track) => String(track.id) === String(state.targetIndex)
+      );
+      const selectedIndex = converted
+        ? targetIndex
+        : identifiedIndex >= 0
+          ? identifiedIndex
+          : state.targetIndex;
+      tracks.forEach((track, index) => {
+        try {
+          if ("enabled" in track) track.enabled = index === selectedIndex;
+        } catch (_) {}
+        try {
+          if ("selected" in track) track.selected = index === selectedIndex;
+        } catch (_) {}
+      });
+      state.preparing = false;
+      if (state.resumePlayback && !controller.startupAudioGateActive && controller.video.paused)
+        controller.resume();
+      controller.emitVideoEvent("webosaudioconversionchanged", {});
+    }
+  });
+}
+async function fallback(controller, state) {
+  if (!active(controller, state) || state.fallingBack) return;
+  state.fallingBack = true;
+  state.preparing = false;
+  state.stopPresentationObserver?.();
+  setBuffering(controller, state, false);
+  state.cancelReload?.();
+  controller.webOsDtsAudioFailures.add(state.key);
+  controller.emitVideoEvent("webosaudioconversionchanged", {});
+  clearInterval(state.poll);
+  state.worker?.terminate();
+  state.worker = null;
+  if (state.id) await companion("audioTranscodeStop", { id: state.id }).catch(() => {});
+  state.id = "";
+  try {
+    await reload(controller, state, await playableOriginalUrl(controller, state.originalUrl));
+    if (active(controller, state)) select(controller, state);
+  } catch (_) {
+    if (active(controller, state))
+      controller.emitVideoEvent("webosaudiotrackselectionchanged", {
+        status: "failed",
+        selectionKind: state.kind,
+        targetTrackIndex: state.targetIndex,
+        selectedTrackIndex: state.selectedIndex
+      });
+  }
+}
+function poll(controller, state) {
+  let busy = false,
+    generation = 0,
+    lastProgress = performance.now(),
+    lastTime = controller.video.currentTime;
+  state.poll = setInterval(async () => {
+    if (busy || !active(controller, state) || state.fallingBack) return;
+    busy = true;
+    try {
+      const video = controller.video;
+      // The exact seek mutes while it decodes to the target; that is not the
+      // mute state a later conversion reload must restore.
+      if (!state.cancelReload && !controller.isWebOsExactSeekInFlight?.())
+        state.originalMuted = video.muted;
+      if (video.readyState > 0) state.lastPosition = Math.max(0, Number(video.currentTime) || 0);
+      const response = await fetch(
+        `${state.base}${state.path}/control?time=${Math.max(0, Number(video.currentTime) || 0)}`,
+        { signal: state.abort.signal }
+      );
+      if (!response.ok) throw new Error("Audio conversion service unavailable");
+      const result = await response.json();
+      if (!active(controller, state)) return;
+      if (result.error) throw new Error("Audio conversion failed");
+      if (video.paused || video.currentTime !== lastTime) lastProgress = performance.now();
+      lastTime = video.currentTime;
+      if (result.g && result.g !== generation) {
+        generation = result.g;
+        lastProgress = performance.now();
+        state.worker?.terminate();
+        const currentGeneration = generation;
+        const url = URL.createObjectURL(
+          new Blob(
+            [`importScripts(${JSON.stringify(`${state.base}/audio-transcode/assets/worker.js`)});`],
+            { type: "application/javascript" }
+          )
+        );
+        try {
+          state.worker = new Worker(url);
+        } finally {
+          URL.revokeObjectURL(url);
+        }
+        state.worker.onerror = () => {
+          if (active(controller, state) && generation === currentGeneration)
+            void fallback(controller, state);
+        };
+        state.worker.onmessage = ({ data }) => {
+          if (!active(controller, state) || generation !== currentGeneration) return;
+          // LG can request its resume/seek range before the next control poll.
+          // The old encoder then receives 409; the poll starts the new generation.
+          if (data.superseded) return;
+          if (data.type === "ready" || data.type === "progress") {
+            state.heap = data.heap;
+            return;
+          }
+          if (data.error || data.ret !== 0) void fallback(controller, state);
+        };
+        state.worker.postMessage({
+          base: state.base,
+          path: state.path,
+          g: currentGeneration,
+          downmix: state.downmix,
+          format: state.format,
+          bitrate: state.bitrate
+        });
+      }
+      if (!video.paused && performance.now() - lastProgress > 30000)
+        throw new Error("Audio conversion stalled");
+    } catch (_) {
+      if (active(controller, state)) void fallback(controller, state);
+    } finally {
+      busy = false;
+    }
+  }, 500);
+}
+export function createWebOsDtsAudioMethods() {
+  return {
+    isWebOsDtsAudioBuffering() {
+      const state = this.webOsDtsAudioState;
+      return (
+        Platform.isWebOS() &&
+        Boolean(state && !state.fallingBack && (state.preparing || (state.id && state.buffering)))
+      );
+    },
+    hasWebOsDtsAudioConversionFailed(track, targetIndex) {
+      if (!Platform.isWebOS()) return false;
+      if (typeof WebAssembly !== "object" || typeof Worker !== "function") return true;
+      const url = this.webOsDtsAudioState?.originalUrl || this.currentPlaybackUrl;
+      return Boolean(
+        this.webOsDtsAudioFailures?.has(`${url}|${track?.sourceTrackId || targetIndex}`)
+      );
+    },
+    stopWebOsDtsAudioTranscode({ resetFailures = false } = {}) {
+      const state = this.webOsDtsAudioState;
+      this.webOsDtsAudioState = null;
+      close(this, state);
+      if (resetFailures || !this.webOsDtsAudioFailures) this.webOsDtsAudioFailures = new Set();
+      if (resetFailures) {
+        // A new source: release the compatible copy of the previous one.
+        const compatible = this.webOsCompatibleAudio;
+        this.webOsCompatibleAudio = null;
+        this.webOsCompatibleAudioAttempted = "";
+        this.webOsRejectedAudioCodecs = null;
+        this.webOsUnsupportedAudioUrl = "";
+        if (compatible) void companion("audioTranscodeStop", { id: compatible.id }).catch(() => {});
+      }
+    },
+    // webOS 6 refuses a whole MKV that declares FLAC or Opus audio, which its
+    // own media player decodes (#2085). Replay it once through the local
+    // service with those tracks hidden, when another audio track remains.
+    async startWebOsCompatibleAudioPlayback() {
+      const url = this.currentPlaybackUrl;
+      if (
+        !Platform.isWebOS() ||
+        !this.video ||
+        this.playbackEngine !== "native-file" ||
+        !/^https?:\/\//i.test(String(url || "")) ||
+        this.webOsCompatibleAudioAttempted === url
+      )
+        return false;
+      this.webOsCompatibleAudioAttempted = url;
+      try {
+        const compatible = await openCompatibleSource(this, url);
+        if (this.currentPlaybackUrl !== url) return false;
+        if (typeof compatible === "object") {
+          this.webOsRejectedAudioCodecs = new Set(["dts", "truehd", "flac", "opus"]);
+          const index = Number(compatible.trackIndex) || 0;
+          return this.setWebOsAudioTrackWithDtsConversion(
+            { sourceTrackId: compatible.trackNumber },
+            index,
+            index,
+            "embedded",
+            true,
+            true
+          );
+        }
+        if (this.webOsCompatibleAudio?.originalUrl !== url) return false;
+        const compatibleUrl = compatible;
+        this.webOsRejectedAudioCodecs = new Set(["dts", "truehd", "flac", "opus"]);
+        await loadWebOsMkvSource(this, compatibleUrl);
+        if (this.currentPlaybackUrl !== url) return false;
+        this.video.play()?.catch(() => {});
+        return true;
+      } catch (error) {
+        this.webOsCompatibleAudio = null;
+        console.warn("webOS compatible audio replay failed", {
+          reason: String(error?.errorText || error?.message || error)
+        });
+        return false;
+      }
+    },
+    setWebOsAudioTrackWithDtsConversion(
+      track,
+      targetIndex,
+      selectedIndex,
+      kind = "embedded",
+      attempt = false,
+      resumeAfterSwitch = false,
+      startPosition = null
+    ) {
+      if (!Platform.isWebOS() || !this.video || !this.isUsingNativePlayback()) return false;
+      const previous = this.webOsDtsAudioState;
+      const originalUrl = previous?.originalUrl || this.currentPlaybackUrl;
+      const needsRestore = Boolean(previous?.id);
+      const originalMuted =
+        previous && (previous.cancelReload || this.isWebOsExactSeekInFlight?.())
+          ? previous.originalMuted
+          : this.video.muted;
+      this.stopWebOsDtsAudioTranscode();
+      const state = {
+        originalUrl,
+        targetIndex,
+        selectedIndex,
+        kind,
+        originalMuted,
+        lastPosition: this.video.currentTime,
+        startPosition,
+        cancelled: false,
+        fallingBack: false,
+        controlPaused: Boolean(this.video.paused),
+        resumePlayback: resumeAfterSwitch || this.isPlaying || this.startupAudioGateActive,
+        preparing: Boolean(
+          needsRestore ||
+          (attempt &&
+            !this.webOsDtsAudioFailures.has(`${originalUrl}|${track.sourceTrackId || targetIndex}`))
+        ),
+        abort: new AbortController(),
+        key: `${originalUrl}|${track.sourceTrackId || targetIndex}`
+      };
+      this.webOsDtsAudioState = state;
+      // At startup the original stream is silent (DTS) and the conversion takes a few
+      // seconds to start; hold the first frame instead of playing it and then
+      // reloading the converted file from a few seconds in.
+      if ((resumeAfterSwitch || this.startupAudioGateActive) && state.preparing) this.video.pause();
+      this.emitVideoEvent("webosaudioconversionchanged", {});
+      this.emitVideoEvent("webosaudiotrackselectionchanged", {
+        status: "pending",
+        selectionKind: kind,
+        targetTrackIndex: targetIndex,
+        selectedTrackIndex: selectedIndex
+      });
+      void (async () => {
+        if (!attempt || this.webOsDtsAudioFailures.has(state.key)) {
+          try {
+            if (needsRestore)
+              await reload(this, state, await playableOriginalUrl(this, originalUrl));
+            if (active(this, state)) select(this, state);
+          } catch (_) {
+            void fallback(this, state);
+          }
+          return;
+        }
+        try {
+          if (typeof WebAssembly !== "object" || typeof Worker !== "function")
+            throw new Error("Audio conversion unavailable");
+          state.base = await localServiceBase();
+          if (!active(this, state)) return;
+          const created = await companion("audioTranscodeCreate", {
+            url: originalUrl,
+            trackNumber: Number(track.sourceTrackId) || 0,
+            trackIndex: targetIndex,
+            // Set once this TV refused the FLAC/Opus tracks of the current source.
+            hideIncompatible: Boolean(this.webOsRejectedAudioCodecs?.size)
+          });
+          if (!active(this, state)) {
+            if (created.id)
+              void companion("audioTranscodeStop", { id: created.id }).catch(() => {});
+            return;
+          }
+          state.id = created.id;
+          state.path = created.path;
+          state.downmix = created.downmix === true;
+          state.format = ["truehd", "flac"].includes(created.format) ? created.format : "dts";
+          state.bitrate = Number(created.bitrate) || 640;
+          state.sourceTrackIndex = created.trackIndex;
+          if (!state.id || !state.path) throw new Error("Audio conversion unavailable");
+          state.onVideoError = (event) => {
+            if (active(this, state) && this.video.currentSrc.includes(state.path)) {
+              event.stopImmediatePropagation();
+              if (!state.cancelReload) state.originalMuted = this.video.muted;
+              void fallback(this, state);
+            }
+          };
+          this.video.addEventListener("error", state.onVideoError, true);
+          observePresentation(this, state);
+          poll(this, state);
+          await reload(this, state, `${state.base}${state.path}/media.mkv`);
+          if (active(this, state)) select(this, state);
+        } catch (error) {
+          if (active(this, state)) {
+            console.warn("webOS audio track conversion failed", {
+              reason: String(error?.errorText || error?.message || error)
+            });
+            void fallback(this, state);
+          }
+        }
+      })();
+      return true;
+    }
+  };
+}

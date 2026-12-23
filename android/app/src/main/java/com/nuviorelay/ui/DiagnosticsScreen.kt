@@ -1,0 +1,217 @@
+package com.nuviorelay.ui
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import android.widget.Toast
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
+import com.nuviorelay.R
+import com.nuviorelay.core.LiveMetrics
+import com.nuviorelay.core.LogEntry
+import com.nuviorelay.ui.theme.RelayColors
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+@Composable
+fun DiagnosticsScreen(
+    metrics: LiveMetrics,
+    logs: List<LogEntry>,
+    onExportReport: (format: String) -> File?,
+    onClearLogs: () -> Unit
+) {
+    val context = LocalContext.current
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text(
+            text = stringResource(R.string.tab_diagnostics),
+            style = MaterialTheme.typography.headlineMedium
+        )
+
+        // Infinix / XOS Android 16 Battery Guide
+        RelayCard(borderColor = RelayColors.CyanPrimary.copy(alpha = 0.35f)) {
+            Text(stringResource(R.string.section_battery_guide), style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(8.dp))
+            Text(stringResource(R.string.battery_step_1), style = MaterialTheme.typography.bodySmall)
+            Spacer(Modifier.height(4.dp))
+            Text(stringResource(R.string.battery_step_2), style = MaterialTheme.typography.bodySmall)
+            Spacer(Modifier.height(4.dp))
+            Text(stringResource(R.string.battery_step_3), style = MaterialTheme.typography.bodySmall)
+            Spacer(Modifier.height(4.dp))
+            Text(stringResource(R.string.battery_step_4), style = MaterialTheme.typography.bodySmall)
+            Spacer(Modifier.height(12.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(
+                    onClick = { openBatteryOptimizationSettings(context) },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text(stringResource(R.string.btn_ignore_battery), color = RelayColors.CyanPrimary, maxLines = 1)
+                }
+                OutlinedButton(
+                    onClick = { openAppDetailsSettings(context) },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text(stringResource(R.string.btn_app_settings), color = RelayColors.TextPrimary, maxLines = 1)
+                }
+            }
+        }
+
+        // System Snapshot
+        Text(stringResource(R.string.section_system_stats), style = MaterialTheme.typography.titleMedium)
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+            MetricTile(
+                label = stringResource(R.string.label_ram_usage),
+                value = "${metrics.appRamUsedMb} MB",
+                subtitle = "${metrics.sysRamAvailMb}/${metrics.sysRamTotalMb} MB free",
+                modifier = Modifier.weight(1f)
+            )
+            MetricTile(
+                label = stringResource(R.string.label_engine_restarts),
+                value = metrics.engineRestarts.toString(),
+                subtitle = "SDK ${Build.VERSION.SDK_INT}",
+                accent = if (metrics.engineRestarts > 0) RelayColors.Warning else RelayColors.Success,
+                modifier = Modifier.weight(1f)
+            )
+        }
+
+        // Export actions
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            Button(
+                onClick = { shareExported(context, onExportReport("txt"), "text/plain") },
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = RelayColors.CyanContainer, contentColor = RelayColors.CyanPrimary)
+            ) {
+                Text(stringResource(R.string.btn_export_txt), fontWeight = FontWeight.Bold, maxLines = 1)
+            }
+            Button(
+                onClick = { shareExported(context, onExportReport("json"), "application/json") },
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = RelayColors.CyanContainer, contentColor = RelayColors.CyanPrimary)
+            ) {
+                Text(stringResource(R.string.btn_export_json), fontWeight = FontWeight.Bold, maxLines = 1)
+            }
+            OutlinedButton(
+                onClick = onClearLogs,
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Text(stringResource(R.string.btn_clear_logs), color = RelayColors.TextSecondary)
+            }
+        }
+
+        // Live redacted logs
+        Text(stringResource(R.string.section_live_logs), style = MaterialTheme.typography.titleMedium)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(RelayColors.Surface)
+                .padding(12.dp)
+        ) {
+            if (logs.isEmpty()) {
+                Text(stringResource(R.string.no_logs), style = MaterialTheme.typography.bodySmall)
+            } else {
+                val df = SimpleDateFormat("HH:mm:ss", Locale.US)
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    logs.takeLast(80).reversed().forEach { entry ->
+                        val color = when (entry.level) {
+                            "E" -> RelayColors.Error
+                            "W" -> RelayColors.Warning
+                            else -> RelayColors.TextSecondary
+                        }
+                        Text(
+                            text = "${df.format(Date(entry.timestampMs))} [${entry.level}/${entry.tag}] ${entry.message}",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp
+                            ),
+                            color = color
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun shareExported(context: Context, file: File?, mimeType: String) {
+    if (file == null || !file.exists()) {
+        Toast.makeText(context, context.getString(R.string.msg_export_error), Toast.LENGTH_SHORT).show()
+        return
+    }
+    try {
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = mimeType
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(shareIntent, file.name))
+    } catch (_: Exception) {
+        Toast.makeText(context, context.getString(R.string.msg_export_error), Toast.LENGTH_SHORT).show()
+    }
+}
+
+private fun openBatteryOptimizationSettings(context: Context) {
+    try {
+        val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+            data = Uri.parse("package:${context.packageName}")
+        }
+        context.startActivity(intent)
+    } catch (_: Exception) {
+        try {
+            context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+        } catch (_: Exception) {
+            openAppDetailsSettings(context)
+        }
+    }
+}
+
+private fun openAppDetailsSettings(context: Context) {
+    try {
+        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.parse("package:${context.packageName}")
+        }
+        context.startActivity(intent)
+    } catch (_: Exception) {
+    }
+}

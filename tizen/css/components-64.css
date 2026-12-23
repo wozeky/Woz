@@ -1,0 +1,158 @@
+.home-hero-description.hero-description-autoscroll,
+.performance-constrained .home-screen-shell .home-hero-description.hero-description-autoscroll,
+.legacy-tizen
+  .home-screen-shell.home-layout-modern
+  .home-hero-description.hero-description-autoscroll {
+  display: block !important;
+  -webkit-line-clamp: unset;
+  line-clamp: unset;
+  max-height: none;
+  overflow: hidden;
+  text-overflow: clip;
+  white-space: normal;
+}
+
+.home-hero-description.hero-description-autoscroll .hero-description-track {
+  display: block;
+  will-change: transform;
+}
+
+.profile-editor-copy-source-value {
+  margin-left: 8px;
+  opacity: 0.78;
+  font-weight: 500;
+}
+
+.nuvio-dialog-actions.profile-copy-settings-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  max-height: 62vh;
+  overflow-y: auto;
+}
+
+.profile-copy-settings-actions .nuvio-dialog-button {
+  width: 100%;
+}
+
+/* Android's Classic/Grid hero description uses four lines, not two. */
+.home-screen-shell.home-layout-classic .home-hero-description,
+.home-screen-shell.home-layout-grid .home-hero-description {
+  max-height: calc(1.55em * 4);
+}
+
+/* Read-only diagnostic rows in Advanced → Network tests. */
+.settings-action-row.settings-info-row {
+  cursor: default;
+  background: var(--bg-elevated);
+  border-color: var(--border-color);
+}
+
+.settings-action-row.settings-info-row .settings-row-value {
+  font-weight: 600;
+}
+
+/* Usenet diagnostics and source statistics inside Settings → Integrations → Usenet. */
+.usenet-diag-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 22px 28px;
+  border-radius: 28px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-color);
+}
+
+.usenet-diag-card .settings-stack {
+  padding: 0;
+}
+
+.usenet-diag-header {
+  color: var(--secondary-color);
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  line-height: 1.2;
+  text-transform: uppercase;
+}
+
+.usenet-diag-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 20px;
+  font-size: 24px;
+  line-height: 1.25;
+}
+
+.usenet-diag-label {
+  color: var(--text-secondary);
+}
+
+.usenet-diag-value {
+  color: var(--text-color);
+  font-weight: 600;
+  text-align: right;
+}
+
+.usenet-diag-note {
+  margin: 0;
+  color: var(--text-tertiary);
+  font-size: 20px;
+  line-height: 1.35;
+}
+
+.usenet-stats-bar {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  font-size: 22px;
+  line-height: 1.2;
+}
+
+.usenet-stats-bar-name {
+  flex: 0 0 190px;
+  overflow: hidden;
+  color: var(--text-secondary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.usenet-stats-bar-track {
+  flex: 1 1 auto;
+  height: 12px;
+  overflow: hidden;
+  border-radius: 6px;
+  background: var(--border-color);
+}
+
+.usenet-stats-bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: 6px;
+  background: var(--secondary-color);
+}
+
+.usenet-stats-bar-value {
+  flex: 0 0 72px;
+  color: var(--text-color);
+  font-weight: 600;
+  text-align: right;
+}
+
+.settings-usenet-tune-dialog {
+  max-width: min(878px, calc(100vw - 96px));
+  max-height: calc(100vh - 96px);
+  overflow: hidden;
+}
+
+.settings-usenet-tune-dialog > * {
+  flex-shrink: 0;
+}
+
+.settings-usenet-tune-dialog > .settings-option-dialog-message {
+  flex: 1 1 auto;
+  flex-shrink: 1;
+  min-height: 0;
+  max-height: none;
+}

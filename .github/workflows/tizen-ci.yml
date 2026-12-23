@@ -1,0 +1,82 @@
+name: Tizen CI
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - "tizen/**"
+      - ".github/workflows/tizen-ci.yml"
+  pull_request:
+    paths:
+      - "tizen/**"
+      - ".github/workflows/tizen-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tizen-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-test-package:
+    name: Lint, Test & Package Unsigned Tizen WGT
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: tizen/package-lock.json
+
+      - name: Install dependencies
+        working-directory: tizen
+        run: npm ci
+
+      - name: Run ESLint
+        working-directory: tizen
+        run: npm run lint
+
+      - name: Build and run Tizen unit tests
+        working-directory: tizen
+        run: |
+          npm run build
+          node --test "js/**/*.test.mjs" "scripts/test-*.{mjs,cjs}"
+
+      - name: Package unsigned Tizen WGT
+        working-directory: tizen
+        run: npm run package:tizen
+
+      - name: Stage unsigned WGT artifact
+        run: |
+          mkdir -p dist
+          WGT_SOURCE="$(find tizen -maxdepth 1 -type f -name '*.wgt' | sort | head -n 1)"
+          if [[ -z "${WGT_SOURCE}" ]]; then
+            echo "::error::No .wgt output found in tizen/ after npm run package:tizen"
+            exit 1
+          fi
+          cp "${WGT_SOURCE}" dist/NuvioTVSmart-NuvioRelay-unsigned.wgt
+          ls -lh dist/NuvioTVSmart-NuvioRelay-unsigned.wgt
+          (cd dist && sha256sum NuvioTVSmart-NuvioRelay-unsigned.wgt > SHA256SUMS-tizen.txt)
+          cat dist/SHA256SUMS-tizen.txt
+          cat <<'EOF' >> "${GITHUB_STEP_SUMMARY}"
+          ### Tizen WGT Signing Notice
+          `NuvioTVSmart-NuvioRelay-unsigned.wgt` is **unsigned**. Samsung Tizen TVs (including One UI Tizen 10) **cannot install unsigned `.wgt` files directly**. The package must be signed with a Samsung Author/Distributor certificate bound to your TV's DUID before installation (see `docs/KURULUM_REHBERI.md`).
+          EOF
+
+      - name: Upload unsigned Tizen WGT artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nuvio-relay-tizen-unsigned-wgt
+          path: |
+            dist/NuvioTVSmart-NuvioRelay-unsigned.wgt
+            dist/SHA256SUMS-tizen.txt
+          retention-days: 14
+          if-no-files-found: error

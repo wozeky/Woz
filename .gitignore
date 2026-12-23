@@ -1,0 +1,31 @@
+# Nuvio Relay .gitignore
+
+# Android build outputs and downloaded native binary (fetched via android/scripts/fetch-torrserver.sh)
+android/.gradle/
+android/build/
+android/app/build/
+android/app/src/main/jniLibs/arm64-v8a/libtorrserver.so
+android/local.properties
+android/.idea/
+*.apk
+*.aab
+*.keystore
+*.jks
+local.properties
+
+# Tizen / Node build outputs
+tizen/node_modules/
+tizen/dist/
+tizen/build-artifacts/
+tizen/tizen-build/
+tizen/.tizen-signing/
+*.wgt
+
+# Reports / temp / OS
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+dist/
+build-outputs/
+coverage/

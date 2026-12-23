@@ -1,0 +1,13 @@
+/assets/
+/build/
+/.vscode/
+/.kepler/
+*.vpkg
+/buildinfo.json
+/vendor/
+/companion/bundle.js
+/engine/build/
+/engine/dist/
+/engine/native/
+/engine/buildinfo.json
+/engine/CMakeUserPresets.json

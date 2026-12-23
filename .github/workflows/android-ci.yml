@@ -1,0 +1,131 @@
+name: Android CI
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - "android/**"
+      - ".github/workflows/android-ci.yml"
+  pull_request:
+    paths:
+      - "android/**"
+      - ".github/workflows/android-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build & Test Android Relay APK (ARM64 / API 36)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install required Android SDK components
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager --install "platform-tools" "platforms;android-36" "build-tools;36.0.0" || \
+            sdkmanager --install "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Cache TorrServer binary
+        uses: actions/cache@v4
+        with:
+          path: android/app/src/main/jniLibs/arm64-v8a/libtorrserver.so
+          key: torrserver-MatriX.152-168045641261c30cef6ce035ad0d14cda74b143f242f844a0733b04680401522
+
+      - name: Fetch and verify pinned TorrServer binary (16 KB ELF)
+        run: |
+          chmod +x android/scripts/fetch-torrserver.sh
+          bash android/scripts/fetch-torrserver.sh
+
+      - name: Set up Gradle with cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode optional release keystore from secrets
+        id: signing
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [[ -n "${KEYSTORE_B64}" && -n "${KEYSTORE_PASSWORD}" && -n "${KEY_ALIAS}" && -n "${KEY_PASSWORD}" ]]; then
+            echo "${KEYSTORE_B64}" | base64 --decode > "${RUNNER_TEMP}/release.keystore"
+            echo "signed=true" >> "${GITHUB_OUTPUT}"
+            echo "NUVIO_KEYSTORE_PATH=${RUNNER_TEMP}/release.keystore" >> "${GITHUB_ENV}"
+            echo "NUVIO_KEYSTORE_PASSWORD=${KEYSTORE_PASSWORD}" >> "${GITHUB_ENV}"
+            echo "NUVIO_KEY_ALIAS=${KEY_ALIAS}" >> "${GITHUB_ENV}"
+            echo "NUVIO_KEY_PASSWORD=${KEY_PASSWORD}" >> "${GITHUB_ENV}"
+            echo "Release signing secrets detected; release APK will be release-signed."
+          else
+            echo "signed=false" >> "${GITHUB_OUTPUT}"
+            echo "::notice::Android signing secrets not configured. assembleRelease will fall back to debug signing (or unsigned if configured in Gradle)."
+          fi
+
+      - name: Run unit tests and assemble debug/release APKs
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon testDebugUnitTest assembleDebug assembleRelease
+
+      - name: Verify 16 KB ELF alignment on built APKs
+        run: |
+          mapfile -t APKS < <(find android/app/build/outputs/apk -type f -name '*.apk' | sort)
+          if [[ "${#APKS[@]}" -eq 0 ]]; then
+            echo "::error::No APK files found under android/app/build/outputs/apk"
+            exit 1
+          fi
+          for apk in "${APKS[@]}"; do
+            echo "Checking ${apk}..."
+            python3 android/scripts/verify-16kb-elf.py "${apk}"
+          done
+
+      - name: Collect APKs and write SHA-256 summary
+        run: |
+          mkdir -p dist/android
+          find android/app/build/outputs/apk -type f -name '*.apk' -exec cp {} dist/android/ \;
+          ls -lh dist/android/
+          (cd dist/android && sha256sum *.apk > SHA256SUMS-android.txt)
+          cat dist/android/SHA256SUMS-android.txt
+          if [[ "${{ steps.signing.outputs.signed }}" != "true" ]]; then
+            cat <<'EOF' >> "${GITHUB_STEP_SUMMARY}"
+          ### Android Release Signing Notice
+          Signing secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) were not provided. Any `*-release*.apk` artifact uploaded by this run uses the Gradle **debug-signed fallback** (or remains unsigned depending on `build.gradle.kts`) and is intended for sideloading/testing only.
+          EOF
+          fi
+
+      - name: Upload Android APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nuvio-relay-android-apks
+          path: |
+            dist/android/*.apk
+            dist/android/SHA256SUMS-android.txt
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload Android unit test reports (on failure or always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nuvio-relay-android-test-reports
+          path: android/app/build/reports/tests/
+          retention-days: 7
+          if-no-files-found: ignore

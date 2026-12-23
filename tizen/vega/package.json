@@ -1,0 +1,46 @@
+{
+  "name": "nuvio-vega",
+  "version": "0.0.1",
+  "private": true,
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "bash ../scripts/build-vega.sh armv7",
+    "build:simulator": "bash ../scripts/build-vega.sh aarch64"
+  },
+  "dependencies": {
+    "@amazon-devices/keplermediadescriptor": "1.1.17",
+    "@amazon-devices/react-native-kepler": "~4.0.0",
+    "@amazon-devices/react-native-w3cmedia": "~2.3.2",
+    "@amazon-devices/webview": "~4.0.0",
+    "@noble/ciphers": "^2.5.0",
+    "@xmldom/xmldom": "^0.9.12",
+    "base-64": "^1.0.0",
+    "base64-js": "1.5.1",
+    "mediabunny": "^1.66.8",
+    "nuvio-engine-vega": "file:./engine",
+    "react": "19.2.0",
+    "react-native": "0.83.0"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "@amazon-devices/kepler-cli-platform": "^0",
+    "@react-native-community/cli": "20.0.0",
+    "@react-native/babel-preset": "0.83.0",
+    "@react-native/metro-config": "0.83.0"
+  },
+  "kepler": {
+    "projectType": "application",
+    "appName": "NuvioVega",
+    "targets": [
+      "tv"
+    ]
+  },
+  "overrides": {
+    "react": "19.2.0",
+    "react-native": "0.83.0"
+  }
+}

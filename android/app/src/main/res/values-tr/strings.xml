@@ -1,0 +1,120 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Nuvio Relay</string>
+    <string name="tile_label">Nuvio Relay</string>
+    <string name="notif_channel_name">Relay Servisi</string>
+    <string name="notif_channel_desc">Nuvio Relay yerel Wi-Fi üzerinde çalışırken canlı durumu ve kontrolleri gösterir.</string>
+    <string name="notif_title_running">Nuvio Relay çalışıyor</string>
+    <string name="notif_title_starting">Nuvio Relay başlatılıyor…</string>
+    <string name="notif_title_stopping">Nuvio Relay durduruluyor…</string>
+    <string name="notif_action_stop">Durdur</string>
+
+    <!-- Tabs -->
+    <string name="tab_dashboard">Kontrol</string>
+    <string name="tab_profiles">Profiller</string>
+    <string name="tab_devices">Cihazlar</string>
+    <string name="tab_diagnostics">Teşhis</string>
+
+    <!-- Dashboard -->
+    <string name="status_running">ÇALIŞIYOR</string>
+    <string name="status_starting">BAŞLATILIYOR</string>
+    <string name="status_stopped">DURDU</string>
+    <string name="status_error">HATA</string>
+    <string name="btn_start_relay">Relay Başlat</string>
+    <string name="btn_stop_relay">Relay Durdur</string>
+    <string name="label_lan_address">LAN Adresi</string>
+    <string name="label_no_lan">Özel Wi-Fi/Ethernet IP yok</string>
+    <string name="label_mobile_data_warning">Mobil veri aktif — İnternet paketini korumak için Relay engellendi.</string>
+    <string name="label_download">İndirme</string>
+    <string name="label_upload">Yükleme</string>
+    <string name="label_peers_seeds">Seed / Eş</string>
+    <string name="label_cache_fill">RAM Önbellek</string>
+    <string name="label_temperature">Batarya Sıcaklığı</string>
+    <string name="label_active_streams">Aktif Akış</string>
+    <string name="label_lan_throughput">LAN Akışı</string>
+    <string name="label_engine_status">TorrServer Motoru</string>
+    <string name="label_engine_ready">Hazır (127.0.0.1:%1$d)</string>
+    <string name="label_engine_offline">Çevrimdışı</string>
+    <string name="label_idle_remaining">Boşta kapanma: %1$s</string>
+    <string name="label_uptime">Çalışma Süresi</string>
+    <string name="label_device_name">Cihaz Adı</string>
+    <string name="label_language">Dil</string>
+    <string name="lang_system">Sistem</string>
+    <string name="lang_en">English</string>
+    <string name="lang_tr">Türkçe</string>
+    <string name="msg_copied">Panoya kopyalandı</string>
+    <string name="btn_copy">Kopyala</string>
+    <string name="btn_dismiss">Kapat</string>
+    <string name="label_thermal_ok">Normal</string>
+    <string name="label_thermal_light">Ilık</string>
+    <string name="label_thermal_moderate">Orta</string>
+    <string name="label_thermal_severe">Sıcak — ECO önerilir</string>
+    <string name="label_thermal_critical">Kritik</string>
+    <string name="label_notification_permission">Android\'in servisi görünür tutması için bildirim izni önerilir.</string>
+    <string name="btn_grant_permission">İzin Ver</string>
+
+    <!-- Profiles -->
+    <string name="profile_eco">ECO</string>
+    <string name="profile_eco_desc">96 MB RAM · Düşük ısı ve pil · 1080p</string>
+    <string name="profile_balanced">BALANCED</string>
+    <string name="profile_balanced_desc">192 MB RAM · 1080p ve 4K HDR için dengeli</string>
+    <string name="profile_remux_4k">4K REMUX</string>
+    <string name="profile_remux_4k_desc">384 MB RAM · Yüksek bitrate için maksimum kararlılık</string>
+    <string name="profile_custom">ÖZEL</string>
+    <string name="profile_custom_desc">Önbellek, ön-okuma ve bağlantıyı ince ayarla</string>
+    <string name="label_cache_size_mb">Önbellek Boyutu (%1$d MB)</string>
+    <string name="label_read_ahead">Ön-Okuma / Read-Ahead (%1$d%%)</string>
+    <string name="label_preload">Ön-Yükleme / Preload (%1$d%%)</string>
+    <string name="label_connections">Bağlantı Limiti (%1$d)</string>
+    <string name="label_disk_cache">Disk Önbelleği Kullan (İsteğe bağlı)</string>
+    <string name="label_disk_cache_desc">Depolama ömrü ve hız için kapalı tutulması önerilir.</string>
+    <string name="label_remove_on_drop">Bırakıldığında Önbelleği Temizle</string>
+    <string name="label_mobile_guard">Mobil Veride Engelle</string>
+    <string name="label_mobile_guard_desc">Wi-Fi kesilirse Relay otomatik durur.</string>
+    <string name="label_enable_upload">Gönderim / Seed Açık</string>
+    <string name="label_upload_limit">Gönderim Limiti (KB/sn, 0 = sınırsız)</string>
+    <string name="label_idle_timeout">Boşta Otomatik Kapanma</string>
+    <string name="idle_off">Kapalı</string>
+    <string name="idle_15m">15 dk</string>
+    <string name="idle_30m">30 dk</string>
+    <string name="idle_60m">60 dk</string>
+    <string name="btn_apply_profile">Uygula ve Kaydet</string>
+    <string name="btn_clear_disk_cache">Önbelleği Temizle</string>
+    <string name="msg_profile_saved">Profil uygulandı</string>
+    <string name="msg_cache_cleared">TorrServer önbellek dizini temizlendi</string>
+
+    <!-- Devices -->
+    <string name="section_pairing_pin">6 Haneli Eşleştirme PIN\'i</string>
+    <string name="pairing_pin_desc">Bu PIN\'i Samsung TV üzerindeki Nuvio ayarlarına girin.</string>
+    <string name="btn_generate_pin">PIN Oluştur</string>
+    <string name="label_pin_expires">%1$d sn içinde geçersiz</string>
+    <string name="label_pin_locked">Çok fazla hatalı deneme. %1$d sn kilitlendi.</string>
+    <string name="section_pending_requests">Bekleyen İstekler</string>
+    <string name="no_pending_requests">Bekleyen TV isteği yok.</string>
+    <string name="btn_approve">Onayla</string>
+    <string name="btn_reject">Reddet</string>
+    <string name="section_paired_tvs">Eşleşmiş TV\'ler</string>
+    <string name="no_paired_tvs">Henüz eşleşmiş TV yok.</string>
+    <string name="btn_revoke">Kaldır</string>
+    <string name="label_paired_at">Eşleşme: %1$s</string>
+    <string name="label_last_seen">Son görülme: %1$s</string>
+    <string name="label_device_id">Telefon Kimliği: %1$s</string>
+
+    <!-- Diagnostics -->
+    <string name="section_battery_guide">Android 16 ve Infinix / XOS Arka Plan Rehberi</string>
+    <string name="battery_step_1">1. Nuvio Relay için Pil Optimizasyonunu "Kısıtlama Yok" yapın.</string>
+    <string name="battery_step_2">2. XOS / HiOS: Telefon Yöneticisi → Power Marathon → Nuvio Relay otomatik dondurmayı kapatın.</string>
+    <string name="battery_step_3">3. Uygulama Yönetimi içinde Otomatik Başlatma / Arka Plan iznini açın.</string>
+    <string name="battery_step_4">4. 4K film izlerken uygulamayı Son Uygulamalar\'da kilitleyin.</string>
+    <string name="btn_ignore_battery">Pil Optimizasyonu</string>
+    <string name="btn_app_settings">Uygulama Ayarları</string>
+    <string name="section_system_stats">Sistem Özeti</string>
+    <string name="label_ram_usage">Uygulama / Sistem RAM</string>
+    <string name="label_engine_restarts">Motor Yeniden Başlatma</string>
+    <string name="section_live_logs">Canlı Kayıtlar (Gizli Bilgiler Maskeli)</string>
+    <string name="btn_export_txt">TXT Dışa Aktar</string>
+    <string name="btn_export_json">JSON Dışa Aktar</string>
+    <string name="btn_clear_logs">Temizle</string>
+    <string name="no_logs">Henüz teşhis kaydı yok.</string>
+    <string name="msg_export_error">Rapor dışa aktarılamadı</string>
+</resources>
