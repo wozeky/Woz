@@ -148,8 +148,22 @@ jobs:
             echo "::error::No .wgt output found in tizen/ after npm run package:tizen"
             exit 1
           fi
+          RAW_TAG="${{ github.event.inputs.tag_name || github.ref_name }}"
+          if [[ "${RAW_TAG}" =~ ^refs/tags/v(.+)$ ]]; then
+            VERSION="${BASH_REMATCH[1]}"
+          elif [[ "${RAW_TAG}" =~ ^v(.+)$ ]]; then
+            VERSION="${BASH_REMATCH[1]}"
+          else
+            VERSION="$(node -p "require('./tizen/package.json').version")"
+          fi
           cp "${WGT_SOURCE}" dist/release-assets/NuvioTVSmart-NuvioRelay-unsigned.wgt
-          ls -lh dist/release-assets/NuvioTVSmart-NuvioRelay-unsigned.wgt
+          cp "${WGT_SOURCE}" "dist/release-assets/NuvioTV-Tizen-${VERSION}.wgt"
+          unzip -p "${WGT_SOURCE}" update.json > "dist/release-assets/NuvioTV-Tizen-${VERSION}.wgt.json"
+          if [[ ! -s "dist/release-assets/NuvioTV-Tizen-${VERSION}.wgt.json" ]]; then
+            echo "::error::Extracted update.json is missing or empty from ${WGT_SOURCE}"
+            exit 1
+          fi
+          ls -lh dist/release-assets/
 
       - name: Run optional cross-stack E2E relay stream test
         run: |
@@ -163,7 +177,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: release-tizen-wgt
-          path: dist/release-assets/NuvioTVSmart-NuvioRelay-unsigned.wgt
+          path: |
+            dist/release-assets/*.wgt
+            dist/release-assets/*.wgt.json
           retention-days: 7
           if-no-files-found: error
 
@@ -193,7 +209,7 @@ jobs:
         working-directory: dist/release-assets
         run: |
           ls -lh
-          sha256sum *.apk *-unsigned.wgt > SHA256SUMS.txt
+          sha256sum *.apk *.wgt *.wgt.json > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Generate release notes
@@ -215,6 +231,7 @@ jobs:
           ### Assets
           - Android ARM64 APKs (\`*.apk\`, verified 16 KB ELF page-size alignment for Android 16)
           - Tizen Web Widget (\`NuvioTVSmart-NuvioRelay-unsigned.wgt\`)
+          - Tizen self-update assets (\`NuvioTV-Tizen-*.wgt\` and \`NuvioTV-Tizen-*.wgt.json\`)
           - \`SHA256SUMS.txt\`
 
           ### Important Notes
@@ -231,5 +248,6 @@ jobs:
           generate_release_notes: true
           files: |
             dist/release-assets/*.apk
-            dist/release-assets/*-unsigned.wgt
+            dist/release-assets/*.wgt
+            dist/release-assets/*.wgt.json
             dist/release-assets/SHA256SUMS.txt

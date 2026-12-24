@@ -99,7 +99,7 @@ test("reads the Tizen WGT of a release", () => {
         size: 1234,
         digest: "sha256:" + "a".repeat(64),
         browser_download_url:
-          "https://github.com/NuvioMedia/NuvioTVSmart/releases/download/1.7.1/NuvioTV-Tizen-1.7.1.wgt"
+          "https://github.com/wozeky/Woz/releases/download/1.7.1/NuvioTV-Tizen-1.7.1.wgt"
       }
     ]
   });
@@ -108,7 +108,7 @@ test("reads the Tizen WGT of a release", () => {
 });
 
 test("accepts a Tizen package only with the official GitHub digest and sidecar manifest", () => {
-  const base = "https://github.com/NuvioMedia/NuvioTVSmart/releases/download/1.7.1/";
+  const base = "https://github.com/wozeky/Woz/releases/download/1.7.1/";
   const asset = {
     name: "NuvioTV-Tizen-1.7.1.wgt",
     size: 1234,
