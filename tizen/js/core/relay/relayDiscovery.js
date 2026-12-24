@@ -1,54 +1,215 @@
-import { DEFAULT_RELAY_PORT, getStatus, pingPhone } from "./relayProtocol.js";
+import {
+  DEFAULT_RELAY_PORT,
+  discoverViaLocalUdpService,
+  fetchLocalNetworkInfo,
+  getStatus,
+  pingPhone
+} from "./relayProtocol.js";
+import { RelayPerformanceStore } from "./relayPerformanceStore.js";
 import { RelaySettingsStore, extractIpv4SubnetPrefix } from "./relaySettingsStore.js";
 
 const WARMUP_DEBOUNCE_MS = 10000;
 const DEFAULT_SUBNET_PREFIXES = ["192.168.1", "192.168.0"];
+const MAX_SMART_SCAN_HOSTS = 768;
 
 let lastDiscoveryResult = null;
 let lastWarmUpAt = 0;
 let warmUpInFlight = null;
 
+function isPrivateIpv4Octets(first, second) {
+  if (first === 10) return true;
+  if (first === 172 && second >= 16 && second <= 31) return true;
+  if (first === 192 && second === 168) return true;
+  return false;
+}
+
+function parseIpv4(ip) {
+  const parts = String(ip || "")
+    .trim()
+    .split(".");
+  if (parts.length !== 4) return null;
+  const nums = parts.map((p) => Number(p));
+  if (nums.some((n, i) => !Number.isInteger(n) || n < 0 || n > 255 || !/^\d{1,3}$/.test(parts[i]))) {
+    return null;
+  }
+  return nums;
+}
+
+function ipv4ToUint(parts) {
+  return (((parts[0] << 24) >>> 0) + ((parts[1] << 16) >>> 0) + ((parts[2] << 8) >>> 0) + (parts[3] >>> 0)) >>> 0;
+}
+
+function uintToIpv4(val) {
+  return `${(val >>> 24) & 255}.${(val >>> 16) & 255}.${(val >>> 8) & 255}.${val & 255}`;
+}
+
+function netmaskToPrefixLength(netmask) {
+  const parts = parseIpv4(netmask);
+  if (!parts) return 24;
+  let bits = ipv4ToUint(parts);
+  let len = 0;
+  let seenZero = false;
+  for (let i = 31; i >= 0; i -= 1) {
+    const bit = (bits >>> i) & 1;
+    if (bit === 1) {
+      if (seenZero) return 24;
+      len += 1;
+    } else {
+      seenZero = true;
+    }
+  }
+  return len >= 8 && len <= 30 ? len : 24;
+}
+
 function isValidIpv4Prefix(value) {
   const parts = String(value || "")
     .trim()
     .split(".");
-  if (parts.length !== 3) {
-    return false;
-  }
+  if (parts.length !== 3) return false;
   const nums = parts.map((part) => Number(part));
   if (nums.some((num, idx) => !Number.isInteger(num) || num < 0 || num > 255 || !/^\d{1,3}$/.test(parts[idx]))) {
     return false;
   }
-  const [first, second] = nums;
-  if (first === 10) {
-    return true;
-  }
-  if (first === 172 && second >= 16 && second <= 31) {
-    return true;
-  }
-  if (first === 192 && second === 168) {
-    return true;
-  }
-  return false;
+  return isPrivateIpv4Octets(nums[0], nums[1]);
+}
+
+function computeNetworkBroadcast(ip, subnetMask = "255.255.255.0") {
+  const ipP = parseIpv4(ip);
+  const maskP = parseIpv4(subnetMask) || [255, 255, 255, 0];
+  if (!ipP) return "";
+  const ipU = ipv4ToUint(ipP);
+  const maskU = ipv4ToUint(maskP);
+  return uintToIpv4((ipU & maskU) | (~maskU >>> 0));
+}
+
+export function getTvNetworkProfile({ runtime = globalThis, store = RelaySettingsStore } = {}) {
+  const netApi = runtime?.webapis?.network || null;
+  let ip = "";
+  let subnetMask = "";
+  let gateway = "";
+  let tvName = "";
+  let connectionType = -1;
+  let wifiFrequency = null;
+  let wifiSignalLevel = null;
+  let connectedToGateway = null;
+
+  try { ip = String(netApi?.getIp?.() || "").trim(); } catch (_) {}
+  try { subnetMask = String(netApi?.getSubnetMask?.() || "").trim(); } catch (_) {}
+  try { gateway = String(netApi?.getGateway?.() || "").trim(); } catch (_) {}
+  try { tvName = String(netApi?.getTVName?.() || "").trim(); } catch (_) {}
+  try {
+    const ct = netApi?.getActiveConnectionType?.();
+    if (ct !== undefined && ct !== null) connectionType = Number(ct);
+  } catch (_) {}
+  try {
+    const freq = netApi?.getWiFiFrequency?.();
+    if (freq !== undefined && freq !== null && freq !== "") wifiFrequency = freq;
+  } catch (_) {}
+  try {
+    const lvl = netApi?.getWiFiSignalStrengthLevel?.();
+    if (lvl !== undefined && lvl !== null && Number.isFinite(Number(lvl))) wifiSignalLevel = Number(lvl);
+  } catch (_) {}
+  try {
+    const cg = netApi?.isConnectedToGateway?.();
+    if (typeof cg === "boolean") connectedToGateway = cg;
+  } catch (_) {}
+
+  const settings = store && typeof store.get === "function" ? store.get() : null;
+  if (!subnetMask && settings?.lastSubnetMask) subnetMask = settings.lastSubnetMask;
+  if (!gateway && settings?.lastGateway) gateway = settings.lastGateway;
+
+  const prefix = extractIpv4SubnetPrefix(ip) || settings?.lastSubnetPrefix || "";
+  const prefixLength = subnetMask ? netmaskToPrefixLength(subnetMask) : 24;
+  const broadcast = ip ? computeNetworkBroadcast(ip, subnetMask || "255.255.255.0") : "";
+
+  return {
+    ip,
+    subnetMask: subnetMask || "255.255.255.0",
+    prefixLength,
+    prefix,
+    gateway,
+    broadcast,
+    tvName: tvName || settings?.tvName || "Samsung Tizen TV",
+    connectionType,
+    wifiFrequency,
+    wifiSignalLevel,
+    connectedToGateway
+  };
 }
 
 export function buildPrioritizedHostList(subnetPrefix) {
   const prefix = String(subnetPrefix || "").trim();
-  if (!isValidIpv4Prefix(prefix)) {
-    return [];
-  }
+  if (!isValidIpv4Prefix(prefix)) return [];
   const hosts = [];
-  for (let i = 100; i <= 199; i += 1) {
-    hosts.push(`${prefix}.${i}`);
-  }
-  for (let i = 2; i <= 99; i += 1) {
-    hosts.push(`${prefix}.${i}`);
-  }
-  for (let i = 200; i <= 254; i += 1) {
-    hosts.push(`${prefix}.${i}`);
-  }
+  for (let i = 100; i <= 199; i += 1) hosts.push(`${prefix}.${i}`);
+  for (let i = 2; i <= 99; i += 1) hosts.push(`${prefix}.${i}`);
+  for (let i = 200; i <= 254; i += 1) hosts.push(`${prefix}.${i}`);
   hosts.push(`${prefix}.1`);
   return hosts;
+}
+
+/**
+ * Builds a CIDR-aware scan list capped at MAX_SMART_SCAN_HOSTS (768),
+ * expanding /22 or /23 outward from the TV's own /24 slice first and skipping TV/gateway/network/broadcast.
+ */
+export function buildSmartHostList(tvProfile = {}, { pairedPhones = [], maxHosts = MAX_SMART_SCAN_HOSTS } = {}) {
+  const cap = Math.max(16, Math.min(MAX_SMART_SCAN_HOSTS, Number(maxHosts) || MAX_SMART_SCAN_HOSTS));
+  const skip = new Set();
+  if (tvProfile?.ip) skip.add(String(tvProfile.ip).trim());
+  if (tvProfile?.gateway) skip.add(String(tvProfile.gateway).trim());
+
+  const out = [];
+  const seen = new Set();
+  const pushIp = (ip) => {
+    const clean = String(ip || "").trim();
+    if (!clean || skip.has(clean) || seen.has(clean)) return false;
+    if (out.length >= cap) return false;
+    seen.add(clean);
+    out.push(clean);
+    return true;
+  };
+
+  // Seed with paired phones' lastIp & ipHistory first
+  (Array.isArray(pairedPhones) ? pairedPhones : []).forEach((phone) => {
+    if (phone?.lastIp) pushIp(phone.lastIp);
+    if (Array.isArray(phone?.ipHistory)) {
+      phone.ipHistory.forEach(pushIp);
+    }
+  });
+
+  const tvPrefix = tvProfile?.prefix || extractIpv4SubnetPrefix(tvProfile?.ip || "");
+  const ipP = parseIpv4(tvProfile?.ip || "");
+  const prefixLen = Math.max(8, Math.min(30, Number(tvProfile?.prefixLength) || 24));
+
+  if (tvPrefix && isValidIpv4Prefix(tvPrefix)) {
+    buildPrioritizedHostList(tvPrefix).forEach(pushIp);
+  }
+
+  // Expand outward to neighboring /24 slices when real mask is broader than /24 (/22, /23, etc.)
+  if (ipP && prefixLen < 24 && isPrivateIpv4Octets(ipP[0], ipP[1])) {
+    const maskU = prefixLen === 0 ? 0 : ((0xffffffff << (32 - prefixLen)) >>> 0);
+    const tvU = ipv4ToUint(ipP);
+    const netU = (tvU & maskU) >>> 0;
+    const bcastU = (netU | (~maskU >>> 0)) >>> 0;
+    const tvSlice = (tvU >>> 8) & 0xffffff;
+    const firstSlice = (netU >>> 8) & 0xffffff;
+    const lastSlice = (bcastU >>> 8) & 0xffffff;
+
+    for (let offset = 1; offset <= 3 && out.length < cap; offset += 1) {
+      for (const candidateSlice of [tvSlice + offset, tvSlice - offset]) {
+        if (candidateSlice < firstSlice || candidateSlice > lastSlice) continue;
+        const a = (candidateSlice >>> 16) & 255;
+        const b = (candidateSlice >>> 8) & 255;
+        const c = candidateSlice & 255;
+        const slicePrefix = `${a}.${b}.${c}`;
+        if (isValidIpv4Prefix(slicePrefix)) {
+          buildPrioritizedHostList(slicePrefix).forEach(pushIp);
+        }
+      }
+    }
+  }
+
+  return out;
 }
 
 export function detectLocalSubnetPrefixes({ pairedPhones = [], store = RelaySettingsStore, runtime = globalThis } = {}) {
@@ -62,21 +223,16 @@ export function detectLocalSubnetPrefixes({ pairedPhones = [], store = RelaySett
 
   try {
     const tvIp = runtime?.webapis?.network?.getIp?.();
-    if (tvIp) {
-      addPrefix(tvIp);
-    }
+    if (tvIp) addPrefix(tvIp);
   } catch (_) {}
 
   try {
     const settings = store && typeof store.get === "function" ? store.get() : null;
-    if (settings?.lastSubnetPrefix) {
-      addPrefix(settings.lastSubnetPrefix);
-    }
+    if (settings?.lastSubnetPrefix) addPrefix(settings.lastSubnetPrefix);
     const phones = Array.isArray(pairedPhones) && pairedPhones.length ? pairedPhones : settings?.pairedPhones || [];
     phones.forEach((phone) => {
-      if (phone?.lastIp) {
-        addPrefix(phone.lastIp);
-      }
+      if (phone?.lastIp) addPrefix(phone.lastIp);
+      if (Array.isArray(phone?.ipHistory)) phone.ipHistory.forEach(addPrefix);
     });
   } catch (_) {}
 
@@ -88,28 +244,61 @@ export function detectLocalSubnetPrefix(options = {}) {
   return detectLocalSubnetPrefixes(options)[0] || DEFAULT_SUBNET_PREFIXES[0];
 }
 
-export function rankOnlinePhones(phones = []) {
+export function scorePhone(phone = {}, { perfStore = RelayPerformanceStore } = {}) {
+  if (!phone) return -10000;
+  let score = phone.engineReady ? 1000 : 0;
+
+  // User priority (lower number = higher preference); kept dominant under normal 1-2 stream load
+  const priority = Number.isFinite(Number(phone.priority)) ? Number(phone.priority) : 10;
+  score += Math.max(0, 900 - priority * 150);
+
+  // Active stream load penalty
+  const streams = Math.max(0, Number(phone.activeStreams) || 0);
+  score -= streams * 60;
+
+  // Thermal penalty
+  const thermal = String(phone.thermalStatus || phone.status?.thermalStatus || "OK").toUpperCase();
+  if (thermal === "CRITICAL" || thermal === "EMERGENCY" || thermal === "SHUTDOWN") {
+    score -= 350;
+  } else if (thermal === "SEVERE") {
+    score -= 200;
+  } else if (thermal === "MODERATE") {
+    score -= 60;
+  }
+
+  // Battery penalty when unplugged and low
+  const batteryPct = Number(phone.batteryPct ?? phone.status?.batteryPct ?? -1);
+  const charging = Boolean(phone.charging ?? phone.status?.charging ?? false);
+  if (Number.isFinite(batteryPct) && batteryPct >= 0 && !charging) {
+    if (batteryPct <= 15) score -= 180;
+    else if (batteryPct <= 25) score -= 60;
+  }
+
+  // Latency penalty
+  const latencyMs = Number(phone.latencyMs);
+  if (Number.isFinite(latencyMs) && latencyMs > 0) {
+    score -= Math.min(80, latencyMs / 5);
+  }
+
+  // Historical reliability bonus (0..100 -> -60..+60 points)
+  if (perfStore && typeof perfStore.getReliabilityScore === "function" && phone.deviceId) {
+    const reliability = Number(perfStore.getReliabilityScore(phone.deviceId));
+    if (Number.isFinite(reliability)) {
+      score += (Math.max(0, Math.min(100, reliability)) - 50) * 1.2;
+    }
+  }
+
+  return Math.round(score);
+}
+
+export function rankOnlinePhones(phones = [], { perfStore = RelayPerformanceStore } = {}) {
   return phones.slice().sort((a, b) => {
-    const readyA = a?.engineReady ? 1 : 0;
-    const readyB = b?.engineReady ? 1 : 0;
-    if (readyA !== readyB) {
-      return readyB - readyA;
-    }
-    const priorityA = Number.isFinite(Number(a?.priority)) ? Number(a.priority) : 9999;
-    const priorityB = Number.isFinite(Number(b?.priority)) ? Number(b.priority) : 9999;
-    if (priorityA !== priorityB) {
-      return priorityA - priorityB;
-    }
-    const streamsA = Number.isFinite(Number(a?.activeStreams)) ? Number(a.activeStreams) : 0;
-    const streamsB = Number.isFinite(Number(b?.activeStreams)) ? Number(b.activeStreams) : 0;
-    if (streamsA !== streamsB) {
-      return streamsA - streamsB;
-    }
+    const scoreA = scorePhone(a, { perfStore });
+    const scoreB = scorePhone(b, { perfStore });
+    if (scoreA !== scoreB) return scoreB - scoreA;
     const latencyA = Number.isFinite(Number(a?.latencyMs)) ? Number(a.latencyMs) : Number.MAX_SAFE_INTEGER;
     const latencyB = Number.isFinite(Number(b?.latencyMs)) ? Number(b.latencyMs) : Number.MAX_SAFE_INTEGER;
-    if (latencyA !== latencyB) {
-      return latencyA - latencyB;
-    }
+    if (latencyA !== latencyB) return latencyA - latencyB;
     return String(a?.deviceId || "").localeCompare(String(b?.deviceId || ""));
   });
 }
@@ -134,151 +323,231 @@ async function runWithConcurrency(items, concurrency, worker) {
   await Promise.all(workers);
 }
 
-async function probePairedCandidate(pairedPhone, ip, port, { timeoutMs, fetchImpl, pingImpl = pingPhone, statusImpl = getStatus }) {
-  try {
-    const ping = await pingImpl(ip, port, { timeoutMs, fetchImpl });
-    if (!ping || (ping.deviceId && String(ping.deviceId) !== pairedPhone.deviceId)) {
-      return null;
-    }
-    let engineReady = typeof ping.engineReady === "boolean" ? ping.engineReady : null;
-    let activeStreams = Number.isFinite(Number(ping.activeStreams)) ? Number(ping.activeStreams) : null;
-    let statusPayload = null;
+async function enrichPairedMatch(pairedPhone, ping, ip, port, { timeoutMs, fetchImpl, statusImpl = getStatus }) {
+  let engineReady = typeof ping.engineReady === "boolean" ? ping.engineReady : null;
+  let activeStreams = Number.isFinite(Number(ping.activeStreams)) ? Number(ping.activeStreams) : null;
+  let statusPayload = null;
 
-    if ((engineReady === null || activeStreams === null) && pairedPhone.token) {
-      try {
-        statusPayload = await statusImpl(
-          { ...pairedPhone, lastIp: ip, port },
-          { timeoutMs: Math.max(timeoutMs, 800), fetchImpl }
-        );
-        if (engineReady === null) {
-          engineReady = Boolean(statusPayload?.engineReady ?? statusPayload?.torrServerReady ?? statusPayload?.ready);
-        }
-        if (activeStreams === null) {
-          activeStreams = Number.isFinite(Number(statusPayload?.activeStreams)) ? Number(statusPayload.activeStreams) : 0;
-        }
-      } catch (_) {}
-    }
-
-    return {
-      ...pairedPhone,
-      name: String(ping.deviceName || ping.name || pairedPhone.name || "Android Phone").trim(),
-      lastIp: ip,
-      port: Number(ping.port || port || DEFAULT_RELAY_PORT),
-      engineReady: engineReady === null ? true : Boolean(engineReady),
-      activeStreams: activeStreams === null ? 0 : Math.max(0, activeStreams),
-      latencyMs: Number.isFinite(Number(ping.latencyMs)) ? Number(ping.latencyMs) : 0,
-      version: ping.version || statusPayload?.version || "",
-      status: statusPayload || null
-    };
-  } catch (_) {
-    return null;
+  if ((engineReady === null || activeStreams === null) && pairedPhone.token && typeof statusImpl === "function") {
+    try {
+      statusPayload = await statusImpl(
+        { ...pairedPhone, lastIp: ip, port },
+        { timeoutMs: Math.max(timeoutMs, 800), fetchImpl }
+      );
+      if (engineReady === null) {
+        engineReady = Boolean(statusPayload?.engineReady ?? statusPayload?.torrServerReady ?? statusPayload?.ready);
+      }
+      if (activeStreams === null) {
+        activeStreams = Number.isFinite(Number(statusPayload?.activeStreams)) ? Number(statusPayload.activeStreams) : 0;
+      }
+    } catch (_) {}
   }
+
+  return {
+    ...pairedPhone,
+    name: String(ping.deviceName || ping.name || pairedPhone.name || "Android Phone").trim(),
+    lastIp: ip,
+    port: Number(ping.port || port || DEFAULT_RELAY_PORT),
+    engineReady: engineReady === null ? true : Boolean(engineReady),
+    activeStreams: activeStreams === null ? 0 : Math.max(0, activeStreams),
+    latencyMs: Number.isFinite(Number(ping.latencyMs)) ? Number(ping.latencyMs) : 0,
+    thermalStatus: String(ping.thermalStatus || statusPayload?.thermalStatus || "OK"),
+    batteryPct: Number.isFinite(Number(ping.batteryPct)) ? Number(ping.batteryPct) : (statusPayload?.batteryPct ?? -1),
+    charging: Boolean(ping.charging ?? statusPayload?.charging ?? false),
+    apiRevision: Number(ping.apiRevision) || 1,
+    version: ping.relayVersion || ping.version || statusPayload?.appVersion || statusPayload?.version || "",
+    capabilities: Array.isArray(ping.capabilities) ? ping.capabilities.slice() : [],
+    status: statusPayload || null
+  };
+}
+
+function createDiagnosticsSummary({ tvProfile, udpCount = 0, layer1Count = 0, layer2Scanned = 0, online = [], elapsedMs = 0 }) {
+  const readyCount = online.filter((p) => p.engineReady).length;
+  let reason = "OK";
+  if (tvProfile && tvProfile.connectedToGateway === false) {
+    reason = "TV_OFFLINE";
+  } else if (online.length === 0) {
+    reason = "NO_PHONES_FOUND";
+  } else if (readyCount === 0) {
+    reason = "PHONES_FOUND_ENGINE_NOT_READY";
+  }
+  return {
+    reason,
+    tvIp: tvProfile?.ip || "",
+    subnetMask: tvProfile?.subnetMask || "",
+    prefixLength: tvProfile?.prefixLength || 24,
+    gateway: tvProfile?.gateway || "",
+    wifiFrequency: tvProfile?.wifiFrequency ?? null,
+    wifiSignalLevel: tvProfile?.wifiSignalLevel ?? null,
+    udpFound: udpCount,
+    layer1Matched: layer1Count,
+    layer2Scanned,
+    onlineCount: online.length,
+    readyCount,
+    elapsedMs
+  };
 }
 
 export async function findReadyPairedPhone({
   excludeDeviceIds = [],
   allowSubnetScan = true,
+  allowUdpDiscovery = true,
   pingTimeoutMs = 1200,
   scanTimeoutMs = 800,
+  udpTimeoutMs = 900,
   concurrency = 24,
   subnetPrefix = "",
+  onDeviceFound = null,
   fetchImpl,
   store = RelaySettingsStore,
+  perfStore = RelayPerformanceStore,
   runtime = globalThis,
   pingImpl = pingPhone,
-  statusImpl = getStatus
+  statusImpl = getStatus,
+  udpDiscoverImpl = discoverViaLocalUdpService,
+  networkInfoImpl = fetchLocalNetworkInfo
 } = {}) {
   const startedAt = Date.now();
   const settings = store && typeof store.get === "function" ? store.get() : { pairedPhones: [] };
   const excludeSet = new Set((Array.isArray(excludeDeviceIds) ? excludeDeviceIds : []).map((id) => String(id || "").trim()));
   const candidates = (settings.pairedPhones || []).filter((phone) => phone?.deviceId && !excludeSet.has(phone.deviceId));
 
+  const tvProfile = getTvNetworkProfile({ runtime, store });
+  if (!tvProfile.ip && typeof networkInfoImpl === "function") {
+    try {
+      const info = await networkInfoImpl({ fetchImpl, timeoutMs: 400 });
+      if (info?.primary?.ip) {
+        tvProfile.ip = info.primary.ip;
+        tvProfile.subnetMask = info.primary.netmask || tvProfile.subnetMask;
+        tvProfile.prefixLength = netmaskToPrefixLength(tvProfile.subnetMask);
+        tvProfile.prefix = extractIpv4SubnetPrefix(info.primary.ip) || tvProfile.prefix;
+      }
+    } catch (_) {}
+  }
+
   if (!candidates.length) {
     const emptyResult = {
       selected: null,
       online: [],
       scannedSubnet: null,
-      elapsedMs: Math.max(0, Date.now() - startedAt)
+      elapsedMs: Math.max(0, Date.now() - startedAt),
+      diagnostics: createDiagnosticsSummary({ tvProfile, elapsedMs: Math.max(0, Date.now() - startedAt) })
     };
     lastDiscoveryResult = emptyResult;
     return emptyResult;
   }
 
-  // Layer 1: Fast parallel ping to all paired phones' last-known IP:port.
-  const layer1Matches = await Promise.all(
-    candidates.map((phone) =>
-      phone.lastIp
-        ? probePairedCandidate(phone, phone.lastIp, phone.port || DEFAULT_RELAY_PORT, {
-            timeoutMs: pingTimeoutMs,
-            fetchImpl,
-            pingImpl,
-            statusImpl
-          })
-        : Promise.resolve(null)
-    )
-  );
-
+  const pairedById = new Map(candidates.map((phone) => [phone.deviceId, phone]));
   const onlineByDeviceId = new Map();
-  layer1Matches.filter(Boolean).forEach((match) => {
-    onlineByDeviceId.set(match.deviceId, match);
-    if (store && typeof store.updatePhoneIp === "function") {
-      store.updatePhoneIp(match.deviceId, match.lastIp, match.port);
-    }
-  });
+  const triedIps = new Set();
 
-  let scannedSubnet = null;
-
-  // Layer 2: Bounded /24 subnet rediscovery if no paired phone responded at its last IP.
-  if (onlineByDeviceId.size === 0 && allowSubnetScan) {
-    const prefixes = subnetPrefix && isValidIpv4Prefix(subnetPrefix)
-      ? [String(subnetPrefix).trim()]
-      : detectLocalSubnetPrefixes({ pairedPhones: candidates, store, runtime });
-    const pairedById = new Map(candidates.map((phone) => [phone.deviceId, phone]));
-    const triedIps = new Set(candidates.map((phone) => phone.lastIp).filter(Boolean));
-
-    for (const prefix of prefixes) {
-      scannedSubnet = prefix;
-      const hosts = buildPrioritizedHostList(prefix).filter((ip) => !triedIps.has(ip));
-      await runWithConcurrency(hosts, concurrency, async (ip) => {
-        try {
-          const ping = await pingImpl(ip, DEFAULT_RELAY_PORT, { timeoutMs: scanTimeoutMs, fetchImpl });
-          const deviceId = String(ping?.deviceId || "").trim();
-          const paired = deviceId ? pairedById.get(deviceId) : null;
-          if (!paired) {
-            return;
-          }
-          const enriched = await probePairedCandidate(
-            paired,
-            ip,
-            Number(ping.port || paired.port || DEFAULT_RELAY_PORT),
-            {
-              timeoutMs: scanTimeoutMs,
-              fetchImpl,
-              pingImpl: async () => ping,
-              statusImpl
-            }
-          );
-          if (!enriched) {
-            return;
-          }
-          onlineByDeviceId.set(enriched.deviceId, enriched);
-          if (store && typeof store.updatePhoneIp === "function") {
-            store.updatePhoneIp(enriched.deviceId, enriched.lastIp, enriched.port);
-          }
-        } catch (_) {}
-      });
-      if (onlineByDeviceId.size > 0) {
-        break;
+  const recordMatch = async (ping, ip, fallbackPort, timeoutMs) => {
+    const deviceId = String(ping?.deviceId || "").trim();
+    if (!deviceId || !pairedById.has(deviceId)) return null;
+    const paired = pairedById.get(deviceId);
+    const port = Number(ping.port || fallbackPort || paired.port || DEFAULT_RELAY_PORT);
+    const enriched = await enrichPairedMatch(paired, ping, ip, port, { timeoutMs, fetchImpl, statusImpl });
+    const prev = onlineByDeviceId.get(deviceId);
+    if (!prev || (!prev.engineReady && enriched.engineReady) || enriched.latencyMs < prev.latencyMs) {
+      onlineByDeviceId.set(deviceId, enriched);
+      if (store && typeof store.updatePhoneIp === "function") {
+        store.updatePhoneIp(enriched.deviceId, enriched.lastIp, enriched.port);
+      }
+      if (typeof onDeviceFound === "function") {
+        try { onDeviceFound(enriched); } catch (_) {}
       }
     }
+    return enriched;
+  };
+
+  // Layer 1: Fast parallel ping to ALL known IPs (lastIp + ipHistory) of all paired phones.
+  // Crucially, match ANY paired deviceId that responds at an IP — fixes mutual DHCP IP swaps!
+  const knownTargets = [];
+  const seenTargetKey = new Set();
+  candidates.forEach((phone) => {
+    const ips = [];
+    if (phone.lastIp) ips.push(phone.lastIp);
+    if (Array.isArray(phone.ipHistory)) ips.push(...phone.ipHistory);
+    const port = phone.port || DEFAULT_RELAY_PORT;
+    ips.forEach((ip) => {
+      const key = `${ip}:${port}`;
+      if (!ip || seenTargetKey.has(key)) return;
+      seenTargetKey.add(key);
+      triedIps.add(ip);
+      knownTargets.push({ ip, port });
+    });
+  });
+
+  await Promise.all(
+    knownTargets.map(async ({ ip, port }) => {
+      try {
+        const ping = await pingImpl(ip, port, { timeoutMs: pingTimeoutMs, fetchImpl });
+        if (ping?.deviceId) {
+          await recordMatch(ping, ip, port, pingTimeoutMs);
+        }
+      } catch (_) {}
+    })
+  );
+
+  const layer1Count = onlineByDeviceId.size;
+  const hasReadyPhone = () => Array.from(onlineByDeviceId.values()).some((p) => p.engineReady);
+
+  // Layer 0 (fallback fast path): Local Node UDP v2 broadcast probe when no ready phone yet.
+  let udpCount = 0;
+  if (!hasReadyPhone() && allowUdpDiscovery && typeof udpDiscoverImpl === "function") {
+    try {
+      const udpDevices = await udpDiscoverImpl({
+        timeoutMs: udpTimeoutMs,
+        fetchImpl,
+        targets: tvProfile.broadcast ? [tvProfile.broadcast] : []
+      });
+      if (Array.isArray(udpDevices)) {
+        for (const dev of udpDevices) {
+          const devId = String(dev?.deviceId || "").trim();
+          if (!devId || !pairedById.has(devId) || !dev?.ip) continue;
+          udpCount += 1;
+          await recordMatch(dev, dev.ip, dev.port || DEFAULT_RELAY_PORT, pingTimeoutMs);
+        }
+      }
+    } catch (_) {}
   }
 
-  const online = rankOnlinePhones(Array.from(onlineByDeviceId.values()));
+  // Layer 2: Smart CIDR-aware subnet scan whenever NO *READY* phone has been found yet.
+  // Fixes the bug where an unready phone blocked discovering a ready backup phone!
+  let scannedSubnet = null;
+  let layer2Scanned = 0;
+  if (!hasReadyPhone() && allowSubnetScan) {
+    const hosts =
+      subnetPrefix && isValidIpv4Prefix(subnetPrefix)
+        ? buildPrioritizedHostList(subnetPrefix).filter((ip) => !triedIps.has(ip))
+        : buildSmartHostList(tvProfile, { pairedPhones: candidates }).filter((ip) => !triedIps.has(ip));
+
+    scannedSubnet = subnetPrefix && isValidIpv4Prefix(subnetPrefix)
+      ? subnetPrefix
+      : (tvProfile.prefix ? `${tvProfile.prefix}.0/${tvProfile.prefixLength}` : detectLocalSubnetPrefix({ pairedPhones: candidates, store, runtime }));
+
+    await runWithConcurrency(hosts, concurrency, async (ip) => {
+      if (hasReadyPhone() && onlineByDeviceId.size >= candidates.length) {
+        return;
+      }
+      layer2Scanned += 1;
+      try {
+        const ping = await pingImpl(ip, DEFAULT_RELAY_PORT, { timeoutMs: scanTimeoutMs, fetchImpl });
+        if (ping?.deviceId) {
+          await recordMatch(ping, ip, Number(ping.port || DEFAULT_RELAY_PORT), scanTimeoutMs);
+        }
+      } catch (_) {}
+    });
+  }
+
+  const online = rankOnlinePhones(Array.from(onlineByDeviceId.values()), { perfStore });
+  const elapsedMs = Math.max(0, Date.now() - startedAt);
   const result = {
     selected: online[0] || null,
     online,
     scannedSubnet,
-    elapsedMs: Math.max(0, Date.now() - startedAt)
+    elapsedMs,
+    diagnostics: createDiagnosticsSummary({ tvProfile, udpCount, layer1Count, layer2Scanned, online, elapsedMs })
   };
   lastDiscoveryResult = result;
   return result;
@@ -286,70 +555,146 @@ export async function findReadyPairedPhone({
 
 export async function discoverAllLanPhones({
   subnetPrefix = "",
-  concurrency = 12,
-  scanTimeoutMs = 900,
+  concurrency = 16,
+  scanTimeoutMs = 800,
+  udpTimeoutMs = 1000,
+  allowUdpDiscovery = true,
   onProgress = null,
+  onDeviceFound = null,
   signal = null,
   fetchImpl,
   store = RelaySettingsStore,
   runtime = globalThis,
-  pingImpl = pingPhone
+  pingImpl = pingPhone,
+  udpDiscoverImpl = discoverViaLocalUdpService,
+  networkInfoImpl = fetchLocalNetworkInfo
 } = {}) {
   const settings = store && typeof store.get === "function" ? store.get() : { pairedPhones: [] };
   const pairedIds = new Set((settings.pairedPhones || []).map((phone) => String(phone?.deviceId || "").trim()));
+  const tvProfile = getTvNetworkProfile({ runtime, store });
+  if (!tvProfile.ip && typeof networkInfoImpl === "function") {
+    try {
+      const info = await networkInfoImpl({ fetchImpl, timeoutMs: 400 });
+      if (info?.primary?.ip) {
+        tvProfile.ip = info.primary.ip;
+        tvProfile.subnetMask = info.primary.netmask || tvProfile.subnetMask;
+        tvProfile.prefixLength = netmaskToPrefixLength(tvProfile.subnetMask);
+        tvProfile.prefix = extractIpv4SubnetPrefix(info.primary.ip) || tvProfile.prefix;
+      }
+    } catch (_) {}
+  }
+
+  const foundById = new Map();
+  let matchedSubnetPrefix = "";
+
+  const registerFound = (ping, ip) => {
+    const deviceId = String(ping?.deviceId || "").trim();
+    if (!deviceId) return;
+    if (!matchedSubnetPrefix) {
+      matchedSubnetPrefix = extractIpv4SubnetPrefix(ip) || tvProfile.prefix || "";
+    }
+    const item = {
+      deviceId,
+      name: String(ping.deviceName || ping.name || "Android Phone").trim(),
+      ip,
+      lastIp: ip,
+      port: Number(ping.port || DEFAULT_RELAY_PORT),
+      engineReady: Boolean(ping.engineReady),
+      activeStreams: Number.isFinite(Number(ping.activeStreams)) ? Number(ping.activeStreams) : 0,
+      latencyMs: Number.isFinite(Number(ping.latencyMs)) ? Number(ping.latencyMs) : 0,
+      thermalStatus: String(ping.thermalStatus || "OK"),
+      batteryPct: Number.isFinite(Number(ping.batteryPct)) ? Number(ping.batteryPct) : -1,
+      pairingRequired: ping.pairingRequired !== false,
+      paired: pairedIds.has(deviceId),
+      apiRevision: Number(ping.apiRevision) || 1,
+      version: ping.relayVersion || ping.version || ""
+    };
+    const isNew = !foundById.has(deviceId);
+    foundById.set(deviceId, item);
+    if (isNew && typeof onDeviceFound === "function") {
+      try { onDeviceFound(item); } catch (_) {}
+    }
+  };
+
+  // Layer 0: Fast UDP v2 discovery first (near-instant when Tizen local service is up)
+  if (!signal?.aborted && allowUdpDiscovery && typeof udpDiscoverImpl === "function") {
+    try {
+      const udpDevices = await udpDiscoverImpl({
+        timeoutMs: udpTimeoutMs,
+        fetchImpl,
+        targets: tvProfile.broadcast ? [tvProfile.broadcast] : []
+      });
+      if (Array.isArray(udpDevices)) {
+        for (const dev of udpDevices) {
+          if (signal?.aborted) break;
+          if (!dev?.deviceId || !dev?.ip) continue;
+          registerFound(dev, dev.ip);
+        }
+      }
+    } catch (_) {}
+  }
+
+  // Layer 2: Smart CIDR-aware HTTP scan with multi-subnet fallback (handles routers with broadcast isolation)
   const prefixes =
     subnetPrefix && isValidIpv4Prefix(subnetPrefix)
       ? [String(subnetPrefix).trim()]
       : detectLocalSubnetPrefixes({ pairedPhones: settings.pairedPhones || [], store, runtime });
 
-  const foundById = new Map();
-  let matchedSubnetPrefix = "";
-
+  const scannedIps = new Set();
   for (const prefix of prefixes) {
     if (signal?.aborted || foundById.size > 0) {
       break;
     }
-    const hosts = buildPrioritizedHostList(prefix);
-    let scanned = 0;
+    const rawHosts =
+      !subnetPrefix && tvProfile.prefix && prefix === tvProfile.prefix
+        ? buildSmartHostList(tvProfile, { pairedPhones: settings.pairedPhones || [] })
+        : buildPrioritizedHostList(prefix);
+    const hosts = rawHosts.filter((ip) => {
+      if (scannedIps.has(ip)) return false;
+      scannedIps.add(ip);
+      return true;
+    });
 
+    let scanned = 0;
     await runWithConcurrency(hosts, concurrency, async (ip) => {
-      if (signal?.aborted) {
-        return;
-      }
+      if (signal?.aborted) return;
       try {
         const ping = await pingImpl(ip, DEFAULT_RELAY_PORT, { timeoutMs: scanTimeoutMs, fetchImpl, signal });
-        const deviceId = String(ping?.deviceId || "").trim();
-        if (deviceId) {
-          if (!matchedSubnetPrefix) {
-            matchedSubnetPrefix = prefix;
-          }
-          foundById.set(deviceId, {
-            deviceId,
-            name: String(ping.deviceName || ping.name || "Android Phone").trim(),
-            ip,
-            lastIp: ip,
-            port: Number(ping.port || DEFAULT_RELAY_PORT),
-            engineReady: Boolean(ping.engineReady),
-            activeStreams: Number.isFinite(Number(ping.activeStreams)) ? Number(ping.activeStreams) : 0,
-            latencyMs: Number.isFinite(Number(ping.latencyMs)) ? Number(ping.latencyMs) : 0,
-            pairingRequired: ping.pairingRequired !== false,
-            paired: pairedIds.has(deviceId),
-            version: ping.version || ""
-          });
+        if (ping?.deviceId) {
+          registerFound(ping, ip);
         }
       } catch (_) {}
       scanned += 1;
       if (!signal?.aborted && typeof onProgress === "function") {
-        onProgress({ scanned, total: hosts.length, foundCount: foundById.size, subnetPrefix: prefix });
+        onProgress({
+          scanned,
+          total: hosts.length,
+          foundCount: foundById.size,
+          subnetPrefix: prefix
+        });
       }
     });
   }
 
   if (foundById.size > 0 && !signal?.aborted && matchedSubnetPrefix && store && typeof store.set === "function") {
-    store.set({ lastSubnetPrefix: matchedSubnetPrefix });
+    store.set({
+      lastSubnetPrefix: matchedSubnetPrefix,
+      lastSubnetMask: tvProfile.subnetMask || "",
+      lastGateway: tvProfile.gateway || ""
+    });
   }
 
   return Array.from(foundById.values()).sort((a, b) => a.latencyMs - b.latencyMs);
+}
+
+export async function diagnoseLanDiscovery(options = {}) {
+  const result = await findReadyPairedPhone({ allowSubnetScan: true, allowUdpDiscovery: true, ...options });
+  return result.diagnostics || {
+    reason: result.selected ? "OK" : "NO_PHONES_FOUND",
+    onlineCount: result.online?.length || 0,
+    readyCount: result.online?.filter((p) => p.engineReady).length || 0,
+    elapsedMs: result.elapsedMs || 0
+  };
 }
 
 export function warmUp(options = {}) {
@@ -364,6 +709,7 @@ export function warmUp(options = {}) {
   lastWarmUpAt = now;
   warmUpInFlight = findReadyPairedPhone({
     allowSubnetScan: false,
+    allowUdpDiscovery: true,
     ...options
   })
     .catch(() => lastDiscoveryResult)

@@ -140,3 +140,25 @@ test("isTrackCompatibleWithTizenAvPlay and selectBestCompatibleAudioTrack handle
   const picked = selectBestCompatibleAudioTrack(options, "en");
   assert.equal(picked, options[2]);
 });
+
+test("selectBestCompatibleAudioTrack deprioritizes commentary tracks and evaluatePlaybackRisks surfaces audio conversion", () => {
+  const tracks = [
+    { id: "c0", language: "en", codec: "E-AC-3", name: "Director Commentary" },
+    { id: "m1", language: "en", codec: "AC-3", name: "Main 5.1" }
+  ];
+  assert.equal(selectBestCompatibleAudioTrack(tracks, "en")?.id, "m1");
+
+  const risks = evaluatePlaybackRisks({
+    stream: {
+      name: "Movie 2160p",
+      fileSizeBytes: 20 * 1024 * 1024 * 1024,
+      estimatedBitrateMbps: 25
+    },
+    audioTracks: [{ id: "a0", language: "en", codec: "DTS-HD", selected: true }],
+    audioConversionAvailable: true,
+    torrentStat: { downloadMbps: 40 },
+    lanSpeedMbps: 120
+  });
+  assert.equal(risks.some((r) => r.category === "CODEC_AUDIO_CONVERSION_AVAILABLE"), true);
+  assert.equal(risks.some((r) => r.category === "CODEC_AUDIO_UNSUPPORTED"), false);
+});

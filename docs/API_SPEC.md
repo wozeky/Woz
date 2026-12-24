@@ -1,41 +1,38 @@
-# Nuvio Relay — REST API v1 & Stream Proxy Specification
+# Nuvio Relay — REST API v1 (`apiRevision: 2`) & Stream Proxy Specification
 
-Last updated: 2026-12-23
+Last updated: 2026-12-24
 
 Base URL (LAN only): `http://<phone-lan-ip>:8765`
 
 > **Internal Backend Isolation:** The embedded `TorrServer MatriX.152` process binds strictly to `http://127.0.0.1:8090` (loopback only) and is **not** part of the external LAN API. All Tizen TV requests flow through the Kotlin proxy on port `8765`.
+>
+> **Backward Compatibility:** `protocolVersion` stays `1`; v2.0.0 capabilities are advertised additively via `apiRevision: 2` and `capabilities`.
 
 ---
 
 ## 1. Security Rules & Common Headers
 
 ### Network Filtering
-- **RFC1918 LAN-Only Enforcement:** The proxy accepts connections only from private IPv4 ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) and loopback (`127.0.0.0/8`). Requests from public/non-RFC1918 addresses are rejected with `403 Forbidden`.
-- **Metered Network Guard:** Cellular/metered interfaces trigger protection warnings or block torrent operations unless explicitly allowed on the phone.
+- **RFC1918 LAN-Only Enforcement:** The proxy accepts connections only from private IPv4 ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) and loopback (`127.0.0.0/8`). Requests from public/non-RFC1918 addresses are rejected.
+- **Metered Network Guard:** Cellular/metered default network transitions trigger `registerDefaultNetworkCallback` protection (4s debounce) independently of torrent stats polling.
 
 ### Authentication Modes
 | Route Group | Auth Mechanism | Notes |
 | --- | --- | --- |
-| `GET /api/v1/ping`, `POST /api/v1/pair/request`, `GET /api/v1/pair/status` | **Unauthenticated (LAN-only)** | Rate-limited; never expose secrets or active stream URLs. |
-| All other `/api/v1/*` endpoints | `Authorization: Bearer <deviceToken>` | 256-bit random token issued upon user approval of pairing. |
-| `GET` / `HEAD /stream/{streamToken}/...` | Ephemeral capability `streamToken` in path | Short-lived, bound to specific `{infoHash, fileIdx}`. Designed for Samsung AVPlay compatibility. |
+| `GET /api/v1/ping`, `POST /api/v1/pair/request`, `GET /api/v1/pair/status` | **Unauthenticated (LAN-only)** | Minimal footprint (`pairedDeviceFingerprints` removed in v2.0.0). Pairing rate-limited at `5 req/min/IP` and `10` max active pending requests (`429`). |
+| All other `/api/v1/*` endpoints | `X-Nuvio-Token: <token>` or `Authorization: Bearer <token>` | 256-bit random token (only SHA-256 hash persisted at rest on phone). |
+| `GET` / `HEAD /stream/{streamToken}/...` | Ephemeral capability `streamToken` in path | Short-lived, bound to `{infoHash, fileIdx, tvId, sessionId}`. Designed for Samsung AVPlay compatibility. |
 
 ### Common Headers
 - `Content-Type: application/json; charset=utf-8` (JSON endpoints)
-- `Authorization: Bearer <deviceToken>` (authenticated `/api/v1/*` endpoints)
-- `X-Request-Id: <uuid>` (optional correlation ID)
+- `X-Nuvio-Token: <deviceToken>` or `Authorization: Bearer <deviceToken>` (authenticated `/api/v1/*` endpoints)
 - `Range: bytes=<start>-<end>` (optional on `/stream/...`)
-- `Access-Control-Allow-Origin` (scoped for Tizen web widget origin / LAN client compatibility as configured by the proxy)
+- `Retry-After: 1` (returned on `503` thread-pool/queue backpressure)
 
 ### Standard Error Response
 ```json
 {
-  "error": {
-    "code": "UNAUTHORIZED",
-    "message": "Missing or invalid device token",
-    "requestId": "optional-uuid"
-  }
+  "error": "Invalid or missing X-Nuvio-Token"
 }
 ```
 
@@ -46,24 +43,26 @@ Base URL (LAN only): `http://<phone-lan-ip>:8765`
 | `202 Accepted` | Pairing request created and awaiting phone user approval |
 | `206 Partial Content` | Byte-range media stream slice served |
 | `400 Bad Request` | Malformed JSON, invalid `infoHash`, or invalid parameter |
-| `401 Unauthorized` | Missing, invalid, or revoked Bearer `deviceToken` or `streamToken` |
-| `403 Forbidden` | Non-RFC1918 client IP, denied pairing, or token scope mismatch |
-| `404 Not Found` | Unknown route, torrent, file index, or `pairId` |
+| `401 Unauthorized` | Missing, invalid, or revoked device token |
+| `403 Forbidden` | Non-LAN client IP or invalid/expired `streamToken` |
+| `404 Not Found` | Unknown route, torrent, file index, or `requestId` |
+| `413 Payload Too Large` | Request body exceeds maximum allowed size |
 | `416 Range Not Satisfiable` | Invalid HTTP `Range` header bounds on `/stream/...` |
-| `429 Too Many Requests` | Rate limit hit (e.g., repeated pairing attempts) |
+| `429 Too Many Requests` | Pairing rate limit exceeded (`5/min/IP` or `10` active pending) |
 | `502 Bad Gateway` | Upstream loopback TorrServer error or unexpected response |
-| `503 Service Unavailable` | Relay engine stopped, starting up, or blocked by mobile-data guard |
+| `503 Service Unavailable` | Engine unavailable/starting, blocked by mobile data guard, or bounded executor saturated (`Retry-After: 1`) |
 
 ---
 
 ## 2. Redaction Guarantees
 
-All logs and `/api/v1/diagnostics` exports (TXT/JSON) apply automatic redaction:
-- `Authorization` header values → `[REDACTED]`
-- `deviceToken` and `streamToken` values → `[REDACTED]`
-- `pin` values → `[REDACTED]`
-- Magnet tracker keys / query secrets (e.g., `tr=`, `xs=`, `ws=`) → `[REDACTED]`
-- Sensitive identifiers (optional infohash masking depending on export privacy mode) → partial prefix or `[REDACTED]`
+All logs and `/api/v1/diagnostics` exports (TXT/JSON) apply automatic redaction (explicit secret strings require length >= 4 chars so short dummy strings never corrupt prose):
+- `X-Nuvio-Token` / `Authorization` header values → `[REDACTED]`
+- `token`, `streamToken`, `issuedToken`, `pin`, `passkey`, `apikey` JSON fields → `[REDACTED]`
+- `/stream/{streamToken}/...` path segment → `/stream/[REDACTED]/...`
+- Query secrets (`passkey=`, `key=`, `token=`, `auth=`, `pin=`, `apikey=`) → `[REDACTED]`
+- Tracker announce passkeys (`/announce/<hex16+>`) → `/announce/[REDACTED]`
+- Magnet tracker URLs (`tr=`) → `tr=[REDACTED]`
 
 ---
 
@@ -72,22 +71,41 @@ All logs and `/api/v1/diagnostics` exports (TXT/JSON) apply automatic redaction:
 ### 3.1 Discovery & Health
 
 #### `GET /api/v1/ping`
-Lightweight liveness and discovery probe (used for `lastIp` check and `/24` subnet scan).
+Minimal unauthenticated liveness, health, and capability probe (`pairedDeviceFingerprints` intentionally omitted).
 - **Auth:** None (LAN-only)
 - **Response `200 OK`:**
 ```json
 {
-  "service": "nuvio-relay",
-  "apiVersion": 1,
-  "relayVersion": "1.0.0",
   "deviceId": "stable-random-device-uuid",
   "deviceName": "Infinix GT 20 Pro",
-  "running": true,
-  "torrServerReady": true,
-  "pairRequired": true,
-  "timestampMs": 1766515800000
+  "protocolVersion": 1,
+  "apiRevision": 2,
+  "relayVersion": "2.0.0",
+  "engineReady": true,
+  "activeStreams": 0,
+  "thermalStatus": "OK",
+  "batteryPct": 82,
+  "charging": false,
+  "capabilities": [
+    "udp_discovery_v2",
+    "session_drop",
+    "preload_cancel",
+    "cache_runway",
+    "stall_prediction",
+    "auto_profile",
+    "ebml_v2"
+  ]
 }
 ```
+
+### 3.2 v2.0.0 Request/Response Additions & Loopback Discovery Bridge
+- **`POST /api/v1/torrents/prepare`:** Accepts optional `hintFilename` (improves multi-file episode selection) and `sessionId` (scopes stream tokens per TV playback session). Returns enriched `audioProbe` (`durationSeconds`, `hasFrontCues`, `hdrFormat`, `subtitleTracks`, `recommendedAudioTrackIndex` skipping commentary) and `estimatedBitrateMbps`.
+- **`GET /api/v1/torrents/stat`:** Returns unused `MatriX.152` metrics (`pendingPeers`, `halfOpenPeers`, `loadedSize`, `chunksReadUseful`, `chunksReadWasted`, `piecesDirtiedGood`, `piecesDirtiedBad`) plus `contiguousAheadBytes`, `contiguousAheadPieces`, `frontierPieceCompletePct`, `runwaySec`, `predictedStallSec`, `headOfLineBlocked`, `wastedChunkRatio`, `estimatedBitrateMbps`, `upstreamWaitAvgMs`, `downstreamWaitAvgMs`, `ttfbMs`, `seekCount`, `abortedStreamCount`, and local `diagnosis` (`code`, `confidence`, `detail`).
+- **`POST /api/v1/torrents/drop`:** Accepts optional `sessionId`. Drops the torrent from TorrServer only when zero active sessions remain for that `infoHash`; returns `{ "engineDropped": bool, "remainingSessions": int }`.
+- **`GET /api/v1/status`:** Includes `contiguousAheadBytes`, `runwaySec`, `predictedStallSec`, `rootCause`, `rootCauseConfidence`, `thermalHeadroom`, `batteryPct`, `charging`, and `batteryOptimizationExempt`.
+- **Tizen `plugin-http.cjs` loopback bridge (strict ES5 / Node 4.4.3):**
+  - `GET http://127.0.0.1:<port>/relay-network-info` → returns non-internal private IPv4 `{ interfaces, primary }` with `netmask`/`cidr`.
+  - `POST http://127.0.0.1:<port>/relay-discover` (`{ port?: 8766, timeoutMs?: 300..2000, targets?: string[] }`) → emits `NUVIO_DISCOVER_V2` over one ephemeral UDP socket and returns discovered `{ devices }`.
 
 ---
 

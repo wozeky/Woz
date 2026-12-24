@@ -4,16 +4,18 @@ const SPEEDTEST_DEFAULT_BYTES = 16777216;
 
 export function redactRelaySecret(value, secret = "") {
   let text = String(value ?? "");
-  if (secret && String(secret).trim()) {
-    const escaped = String(secret)
-      .trim()
-      .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const trimmedSecret = secret ? String(secret).trim() : "";
+  if (trimmedSecret.length >= 4) {
+    const escaped = trimmedSecret.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     text = text.replace(new RegExp(escaped, "g"), "[REDACTED]");
   }
   return text
     .replace(/(\/stream\/)[^/?#\s]+(\/?)/gi, "$1[REDACTED]$2")
     .replace(/(x-nuvio-token["']?\s*[:=]\s*["']?)[^\s"',;}\]]+/gi, "$1[REDACTED]")
-    .replace(/(authorization["']?\s*[:=]\s*["']?(?:bearer\s+)?)[^\s"',;}\]]+/gi, "$1[REDACTED]");
+    .replace(/(authorization["']?\s*[:=]\s*["']?(?:bearer\s+)?)[^\s"',;}\]]+/gi, "$1[REDACTED]")
+    .replace(/([?&](?:passkey|key|token|auth|pin|apikey)=)[^&\s"']+/gi, "$1[REDACTED]")
+    .replace(/(\/announce\/)[a-f0-9]{16,}/gi, "$1[REDACTED]")
+    .replace(/([?&]tr=)[^&\s"']+/gi, "$1[REDACTED]");
 }
 
 function stripInvisibleChars(value) {
@@ -131,7 +133,34 @@ function createSafeError(message, { status = 0, code = "", token = "" } = {}) {
   return err;
 }
 
-async function fetchWithTimeout(url, options = {}, { timeoutMs = 5000, fetchImpl = null, signal: externalSignal = null, token = "" } = {}) {
+async function raceWithTimeout(promise, timeoutMs, { onTimeout = null, token = "", label = "Relay request" } = {}) {
+  let timerId = 0;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timerId = setTimeout(() => {
+          if (typeof onTimeout === "function") {
+            try {
+              onTimeout();
+            } catch (_) {}
+          }
+          reject(createSafeError(`${label} timed out after ${timeoutMs}ms`, { code: "TIMEOUT", token }));
+        }, Math.max(100, Number(timeoutMs) || 5000));
+      })
+    ]);
+  } finally {
+    if (timerId) {
+      clearTimeout(timerId);
+    }
+  }
+}
+
+async function fetchWithTimeout(
+  url,
+  options = {},
+  { timeoutMs = 5000, fetchImpl = null, signal: externalSignal = null, token = "", readBody = null } = {}
+) {
   if (typeof fetchImpl !== "function" && typeof globalThis.fetch !== "function") {
     throw createSafeError("Fetch API is unavailable", { code: "NO_FETCH", token });
   }
@@ -159,9 +188,15 @@ async function fetchWithTimeout(url, options = {}, { timeoutMs = 5000, fetchImpl
     ...(controller ? { signal: controller.signal } : {})
   };
 
-  const fetchPromise = Promise.resolve().then(() =>
-    typeof fetchImpl === "function" ? fetchImpl(url, fetchOptions) : globalThis.fetch(url, fetchOptions)
-  );
+  const workPromise = Promise.resolve()
+    .then(() => (typeof fetchImpl === "function" ? fetchImpl(url, fetchOptions) : globalThis.fetch(url, fetchOptions)))
+    .then(async (response) => {
+      if (typeof readBody === "function") {
+        return readBody(response, controller);
+      }
+      return response;
+    });
+
   const timeoutPromise = new Promise((_, reject) => {
     timerId = setTimeout(() => {
       timedOut = true;
@@ -175,7 +210,7 @@ async function fetchWithTimeout(url, options = {}, { timeoutMs = 5000, fetchImpl
   });
 
   try {
-    return await Promise.race([fetchPromise, timeoutPromise]);
+    return await Promise.race([workPromise, timeoutPromise]);
   } catch (error) {
     if (timedOut) {
       throw createSafeError(`Relay request timed out after ${timeoutMs}ms`, { code: "TIMEOUT", token });
@@ -230,12 +265,16 @@ function buildAuthHeaders(phone = {}, extraHeaders = {}) {
 export async function pingPhone(ip, port = DEFAULT_RELAY_PORT, { timeoutMs = 600, signal = null, fetchImpl } = {}) {
   const baseUrl = buildBaseUrl(ip, port);
   const startedAt = Date.now();
-  const response = await fetchWithTimeout(
+  const payload = await fetchWithTimeout(
     `${baseUrl}${API_PREFIX}/ping`,
     { method: "GET", cache: "no-cache" },
-    { timeoutMs, signal, fetchImpl }
+    {
+      timeoutMs,
+      signal,
+      fetchImpl,
+      readBody: (response) => parseJsonResponse(response, { context: "Relay ping" })
+    }
   );
-  const payload = await parseJsonResponse(response, { context: "Relay ping" });
   const latencyMs = Math.max(0, Date.now() - startedAt);
   return {
     ...payload,
@@ -260,16 +299,19 @@ export async function requestPairing(
   if (cleanPin) {
     body.pin = cleanPin;
   }
-  const response = await fetchWithTimeout(
+  return fetchWithTimeout(
     `${baseUrl}${API_PREFIX}/pair/request`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body)
     },
-    { timeoutMs, fetchImpl }
+    {
+      timeoutMs,
+      fetchImpl,
+      readBody: (response) => parseJsonResponse(response, { context: "Relay pairing request" })
+    }
   );
-  return parseJsonResponse(response, { context: "Relay pairing request" });
 }
 
 export async function pollPairingStatus(
@@ -280,32 +322,51 @@ export async function pollPairingStatus(
 ) {
   const baseUrl = buildBaseUrl(ip, port);
   const cleanId = encodeURIComponent(String(requestId || "").trim());
-  const response = await fetchWithTimeout(
+  return fetchWithTimeout(
     `${baseUrl}${API_PREFIX}/pair/status?requestId=${cleanId}`,
     { method: "GET", cache: "no-cache" },
-    { timeoutMs, signal, fetchImpl }
+    {
+      timeoutMs,
+      signal,
+      fetchImpl,
+      readBody: (response) => parseJsonResponse(response, { context: "Relay pairing status" })
+    }
   );
-  return parseJsonResponse(response, { context: "Relay pairing status" });
 }
 
 export async function getStatus(phone = {}, { timeoutMs = 3000, fetchImpl } = {}) {
   const baseUrl = getPhoneBaseUrl(phone);
   const token = String(phone?.token || "").trim();
-  const response = await fetchWithTimeout(
+  return fetchWithTimeout(
     `${baseUrl}${API_PREFIX}/status`,
     {
       method: "GET",
       cache: "no-cache",
       headers: buildAuthHeaders(phone)
     },
-    { timeoutMs, fetchImpl, token }
+    {
+      timeoutMs,
+      fetchImpl,
+      token,
+      readBody: (response) => parseJsonResponse(response, { token, context: "Relay status" })
+    }
   );
-  return parseJsonResponse(response, { token, context: "Relay status" });
 }
 
 export async function prepareTorrent(
   phone = {},
-  { infoHash = "", magnetUri = "", trackers = [], fileIdx = -1, season = null, episode = null, title = "", preload = true } = {},
+  {
+    infoHash = "",
+    magnetUri = "",
+    trackers = [],
+    fileIdx = -1,
+    season = null,
+    episode = null,
+    title = "",
+    hintFilename = "",
+    sessionId = "",
+    preload = true
+  } = {},
   { timeoutMs = 30000, fetchImpl } = {}
 ) {
   const baseUrl = getPhoneBaseUrl(phone);
@@ -320,47 +381,72 @@ export async function prepareTorrent(
     title: String(title || "").trim(),
     preload: preload !== false
   };
-  const response = await fetchWithTimeout(
+  if (hintFilename && String(hintFilename).trim()) {
+    payload.hintFilename = String(hintFilename).trim();
+  }
+  if (sessionId && String(sessionId).trim()) {
+    payload.sessionId = String(sessionId).trim();
+  }
+  return fetchWithTimeout(
     `${baseUrl}${API_PREFIX}/torrents/prepare`,
     {
       method: "POST",
       headers: buildAuthHeaders(phone, { "Content-Type": "application/json" }),
       body: JSON.stringify(payload)
     },
-    { timeoutMs, fetchImpl, token }
+    {
+      timeoutMs,
+      fetchImpl,
+      token,
+      readBody: (response) => parseJsonResponse(response, { token, context: "Relay prepare torrent" })
+    }
   );
-  return parseJsonResponse(response, { token, context: "Relay prepare torrent" });
 }
 
 export async function getTorrentStat(phone = {}, infoHash = "", { timeoutMs = 3000, fetchImpl } = {}) {
   const baseUrl = getPhoneBaseUrl(phone);
   const token = String(phone?.token || "").trim();
   const cleanHash = encodeURIComponent(String(infoHash || "").trim().toLowerCase());
-  const response = await fetchWithTimeout(
+  return fetchWithTimeout(
     `${baseUrl}${API_PREFIX}/torrents/stat?hash=${cleanHash}`,
     {
       method: "GET",
       cache: "no-cache",
       headers: buildAuthHeaders(phone)
     },
-    { timeoutMs, fetchImpl, token }
+    {
+      timeoutMs,
+      fetchImpl,
+      token,
+      readBody: (response) => parseJsonResponse(response, { token, context: "Relay torrent stat" })
+    }
   );
-  return parseJsonResponse(response, { token, context: "Relay torrent stat" });
 }
 
-export async function dropTorrent(phone = {}, infoHash = "", { timeoutMs = 3000, fetchImpl } = {}) {
+export async function dropTorrent(phone = {}, infoHash = "", { timeoutMs = 3000, sessionId = "", force = false, fetchImpl } = {}) {
   const baseUrl = getPhoneBaseUrl(phone);
   const token = String(phone?.token || "").trim();
-  const response = await fetchWithTimeout(
+  const body = { hash: String(infoHash || "").trim().toLowerCase() };
+  if (sessionId && String(sessionId).trim()) {
+    body.sessionId = String(sessionId).trim();
+  }
+  if (force === true) {
+    body.force = true;
+  }
+  return fetchWithTimeout(
     `${baseUrl}${API_PREFIX}/torrents/drop`,
     {
       method: "POST",
       headers: buildAuthHeaders(phone, { "Content-Type": "application/json" }),
-      body: JSON.stringify({ hash: String(infoHash || "").trim().toLowerCase() })
+      body: JSON.stringify(body)
     },
-    { timeoutMs, fetchImpl, token }
+    {
+      timeoutMs,
+      fetchImpl,
+      token,
+      readBody: (response) => parseJsonResponse(response, { token, context: "Relay drop torrent" })
+    }
   );
-  return parseJsonResponse(response, { token, context: "Relay drop torrent" });
 }
 
 export async function probeMediaAudio(phone = {}, infoHash = "", fileIdx = -1, { timeoutMs = 10000, fetchImpl } = {}) {
@@ -368,16 +454,20 @@ export async function probeMediaAudio(phone = {}, infoHash = "", fileIdx = -1, {
   const token = String(phone?.token || "").trim();
   const cleanHash = encodeURIComponent(String(infoHash || "").trim().toLowerCase());
   const cleanIdx = encodeURIComponent(String(Number.isFinite(Number(fileIdx)) ? Number(fileIdx) : -1));
-  const response = await fetchWithTimeout(
+  return fetchWithTimeout(
     `${baseUrl}${API_PREFIX}/media/probe?hash=${cleanHash}&index=${cleanIdx}`,
     {
       method: "GET",
       cache: "no-cache",
       headers: buildAuthHeaders(phone)
     },
-    { timeoutMs, fetchImpl, token }
+    {
+      timeoutMs,
+      fetchImpl,
+      token,
+      readBody: (response) => parseJsonResponse(response, { token, context: "Relay media audio probe" })
+    }
   );
-  return parseJsonResponse(response, { token, context: "Relay media audio probe" });
 }
 
 export function classifyLanReadiness(downloadMbps) {
@@ -396,7 +486,7 @@ export function classifyLanReadiness(downloadMbps) {
 
 export async function runLanSpeedTest(
   phone = {},
-  { bytes = SPEEDTEST_DEFAULT_BYTES, onProgress = null, signal = null, timeoutMs = 20000, fetchImpl } = {}
+  { bytes = SPEEDTEST_DEFAULT_BYTES, onProgress = null, signal = null, timeoutMs = 20000, chunkTimeoutMs = 5000, fetchImpl } = {}
 ) {
   const baseUrl = getPhoneBaseUrl(phone);
   const token = String(phone?.token || "").trim();
@@ -421,64 +511,90 @@ export async function runLanSpeedTest(
   const rttMs = Math.max(0, Date.now() - pingStartedAt);
 
   const downloadStartedAt = Date.now();
-  const response = await fetchWithTimeout(
+  const bytesTransferred = await fetchWithTimeout(
     `${baseUrl}${API_PREFIX}/speedtest?bytes=${encodeURIComponent(String(requestedBytes))}`,
     {
       method: "GET",
       cache: "no-cache",
       headers: buildAuthHeaders(phone)
     },
-    { timeoutMs, fetchImpl, signal, token }
+    {
+      timeoutMs,
+      fetchImpl,
+      signal,
+      token,
+      readBody: async (response, controller) => {
+        if (!response || !response.ok) {
+          throw createSafeError(`Relay speedtest download failed with HTTP ${response?.status || 0}`, {
+            status: Number(response?.status || 0),
+            token
+          });
+        }
+        let transferred = 0;
+        if (response.body && typeof response.body.getReader === "function") {
+          const reader = response.body.getReader();
+          while (true) {
+            if (signal?.aborted) {
+              try {
+                await reader.cancel();
+              } catch (_) {}
+              throw createSafeError("LAN speed test aborted", { code: "ABORTED", token });
+            }
+            const { done, value } = await raceWithTimeout(reader.read(), Math.max(500, Number(chunkTimeoutMs) || 5000), {
+              token,
+              label: "LAN speed test stream",
+              onTimeout: () => {
+                try {
+                  reader.cancel();
+                } catch (_) {}
+                try {
+                  controller?.abort();
+                } catch (_) {}
+              }
+            });
+            if (done) {
+              break;
+            }
+            if (value && typeof value.byteLength === "number") {
+              transferred += value.byteLength;
+            }
+            if (typeof onProgress === "function") {
+              const elapsed = Math.max(1, Date.now() - downloadStartedAt);
+              const currentMbps = (transferred * 8) / (elapsed * 1000);
+              onProgress({
+                bytesTransferred: transferred,
+                totalBytes: requestedBytes,
+                percent: Math.min(100, Math.round((transferred / requestedBytes) * 100)),
+                mbps: Math.round(currentMbps * 10) / 10
+              });
+            }
+          }
+        } else {
+          const buffer = await raceWithTimeout(response.arrayBuffer(), timeoutMs, {
+            token,
+            label: "LAN speed test body",
+            onTimeout: () => {
+              try {
+                controller?.abort();
+              } catch (_) {}
+            }
+          });
+          transferred = buffer ? buffer.byteLength : 0;
+          if (typeof onProgress === "function") {
+            const elapsed = Math.max(1, Date.now() - downloadStartedAt);
+            const currentMbps = (transferred * 8) / (elapsed * 1000);
+            onProgress({
+              bytesTransferred: transferred,
+              totalBytes: requestedBytes,
+              percent: Math.min(100, Math.round((transferred / requestedBytes) * 100)),
+              mbps: Math.round(currentMbps * 10) / 10
+            });
+          }
+        }
+        return transferred;
+      }
+    }
   );
-  if (!response || !response.ok) {
-    throw createSafeError(`Relay speedtest download failed with HTTP ${response?.status || 0}`, {
-      status: Number(response?.status || 0),
-      token
-    });
-  }
-
-  let bytesTransferred = 0;
-  if (response.body && typeof response.body.getReader === "function") {
-    const reader = response.body.getReader();
-    while (true) {
-      if (signal?.aborted) {
-        try {
-          await reader.cancel();
-        } catch (_) {}
-        throw createSafeError("LAN speed test aborted", { code: "ABORTED", token });
-      }
-      const { done, value } = await reader.read();
-      if (done) {
-        break;
-      }
-      if (value && typeof value.byteLength === "number") {
-        bytesTransferred += value.byteLength;
-      }
-      if (typeof onProgress === "function") {
-        const elapsed = Math.max(1, Date.now() - downloadStartedAt);
-        const currentMbps = (bytesTransferred * 8) / (elapsed * 1000);
-        onProgress({
-          bytesTransferred,
-          totalBytes: requestedBytes,
-          percent: Math.min(100, Math.round((bytesTransferred / requestedBytes) * 100)),
-          mbps: Math.round(currentMbps * 10) / 10
-        });
-      }
-    }
-  } else {
-    const buffer = await response.arrayBuffer();
-    bytesTransferred = buffer ? buffer.byteLength : 0;
-    if (typeof onProgress === "function") {
-      const elapsed = Math.max(1, Date.now() - downloadStartedAt);
-      const currentMbps = (bytesTransferred * 8) / (elapsed * 1000);
-      onProgress({
-        bytesTransferred,
-        totalBytes: requestedBytes,
-        percent: Math.min(100, Math.round((bytesTransferred / requestedBytes) * 100)),
-        mbps: Math.round(currentMbps * 10) / 10
-      });
-    }
-  }
 
   const durationMs = Math.max(1, Date.now() - downloadStartedAt);
   const rawMbps = (bytesTransferred * 8) / (durationMs * 1000);
@@ -497,14 +613,60 @@ export async function runLanSpeedTest(
 export async function fetchPhoneDiagnostics(phone = {}, { timeoutMs = 5000, fetchImpl } = {}) {
   const baseUrl = getPhoneBaseUrl(phone);
   const token = String(phone?.token || "").trim();
-  const response = await fetchWithTimeout(
+  return fetchWithTimeout(
     `${baseUrl}${API_PREFIX}/diagnostics`,
     {
       method: "GET",
       cache: "no-cache",
       headers: buildAuthHeaders(phone)
     },
-    { timeoutMs, fetchImpl, token }
+    {
+      timeoutMs,
+      fetchImpl,
+      token,
+      readBody: (response) => parseJsonResponse(response, { token, context: "Relay diagnostics" })
+    }
   );
-  return parseJsonResponse(response, { token, context: "Relay diagnostics" });
+}
+
+export async function discoverViaLocalUdpService({
+  serviceUrl = "http://127.0.0.1:2711",
+  timeoutMs = 1200,
+  udpPort = 8766,
+  targets = [],
+  fetchImpl
+} = {}) {
+  const cleanBase = String(serviceUrl || "http://127.0.0.1:2711").replace(/\/+$/, "");
+  const boundedTimeout = Math.max(300, Math.min(2000, Number(timeoutMs) || 1200));
+  const payload = await fetchWithTimeout(
+    `${cleanBase}/relay-discover`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        timeoutMs: boundedTimeout,
+        port: Number(udpPort) || 8766,
+        targets: Array.isArray(targets) ? targets : []
+      })
+    },
+    {
+      timeoutMs: boundedTimeout + 800,
+      fetchImpl,
+      readBody: (response) => parseJsonResponse(response, { context: "Local UDP discovery" })
+    }
+  );
+  return Array.isArray(payload?.devices) ? payload.devices : [];
+}
+
+export async function fetchLocalNetworkInfo({ serviceUrl = "http://127.0.0.1:2711", timeoutMs = 1000, fetchImpl } = {}) {
+  const cleanBase = String(serviceUrl || "http://127.0.0.1:2711").replace(/\/+$/, "");
+  return fetchWithTimeout(
+    `${cleanBase}/relay-network-info`,
+    { method: "GET", cache: "no-cache" },
+    {
+      timeoutMs,
+      fetchImpl,
+      readBody: (response) => parseJsonResponse(response, { context: "Local network info" })
+    }
+  );
 }

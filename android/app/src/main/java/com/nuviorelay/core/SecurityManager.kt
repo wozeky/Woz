@@ -169,6 +169,7 @@ data class StreamTokenEntry(
     val infoHash: String,
     val fileIdx: Int,
     val tvId: String,
+    val sessionId: String = "",
     val createdAtMs: Long,
     @Volatile var lastActivityMs: Long
 )
@@ -180,7 +181,12 @@ class StreamTokenRegistry(
 ) {
     private val entries = ConcurrentHashMap<String, StreamTokenEntry>()
 
-    fun mint(infoHash: String, fileIdx: Int, tvId: String): StreamTokenEntry {
+    fun mint(
+        infoHash: String,
+        fileIdx: Int,
+        tvId: String,
+        sessionId: String = ""
+    ): StreamTokenEntry {
         pruneExpired()
         val normalizedHash = infoHash.lowercase().trim()
         val token = SecurityManager.generateUrlSafeToken(32, random)
@@ -190,6 +196,7 @@ class StreamTokenRegistry(
             infoHash = normalizedHash,
             fileIdx = fileIdx,
             tvId = tvId,
+            sessionId = sessionId.trim().take(64),
             createdAtMs = now,
             lastActivityMs = now
         )
@@ -227,6 +234,32 @@ class StreamTokenRegistry(
             }
         }
         return removed
+    }
+
+    fun invalidateBySession(tvId: String, infoHash: String, sessionId: String? = null): Int {
+        val normalized = infoHash.lowercase().trim()
+        val safeSession = sessionId?.trim().orEmpty()
+        var removed = 0
+        val iter = entries.entries.iterator()
+        while (iter.hasNext()) {
+            val e = iter.next().value
+            val hashMatches = e.infoHash == normalized
+            val tvMatches = e.tvId == tvId
+            val sessionMatches = safeSession.isEmpty() || e.sessionId == safeSession
+            if (hashMatches && tvMatches && sessionMatches) {
+                iter.remove()
+                removed++
+            }
+        }
+        return removed
+    }
+
+    fun hasActiveTokensForHash(infoHash: String, excludingTvId: String? = null): Boolean {
+        pruneExpired()
+        val normalized = infoHash.lowercase().trim()
+        return entries.values.any { entry ->
+            entry.infoHash == normalized && (excludingTvId == null || entry.tvId != excludingTvId)
+        }
     }
 
     fun invalidateByTvId(tvId: String): Int {
@@ -299,6 +332,7 @@ class SecurityManager(
     val pendingRequests: StateFlow<List<PendingPairRequest>> = _pendingRequests.asStateFlow()
 
     private val allRequests = LinkedHashMap<String, PendingPairRequest>()
+    private val pairAttemptsByIp = ConcurrentHashMap<String, ArrayDeque<Long>>()
 
     fun generatePin(): String = synchronized(lock) {
         val now = clockMs()
@@ -366,12 +400,27 @@ class SecurityManager(
         }
         if (existing != null) return existing
 
+        val now = clockMs()
+        val ipKey = remoteIp.trim().ifEmpty { "unknown" }
+        val deque = pairAttemptsByIp.getOrPut(ipKey) { ArrayDeque() }
+        while (deque.isNotEmpty() && now - deque.first() > PAIR_RATE_WINDOW_MS) {
+            deque.removeFirst()
+        }
+        if (deque.size >= MAX_PAIR_REQ_PER_IP_PER_MIN) {
+            throw PairRateLimitException("Too many pairing requests from this IP; please wait a minute")
+        }
+        val activePendingCount = allRequests.values.count { it.status == PairRequestStatus.PENDING }
+        if (activePendingCount >= MAX_ACTIVE_PENDING_REQUESTS) {
+            throw PairRateLimitException("Too many pending pairing requests; approve or reject existing ones first")
+        }
+        deque.addLast(now)
+
         val request = PendingPairRequest(
             requestId = UUID.randomUUID().toString(),
             tvId = safeTvId,
             tvName = safeTvName,
             remoteIp = remoteIp,
-            createdAtMs = clockMs(),
+            createdAtMs = now,
             status = PairRequestStatus.PENDING,
             issuedToken = null
         )
@@ -550,7 +599,6 @@ class SecurityManager(
                     put("tvId", d.tvId)
                     put("tvName", d.tvName)
                     put("tokenHash", d.tokenHash)
-                    put("token", d.token)
                     put("pairedAtMs", d.pairedAtMs)
                     put("lastSeenAtMs", d.lastSeenAtMs)
                 }
@@ -564,6 +612,9 @@ class SecurityManager(
         const val PIN_LOCKOUT_MS: Long = 60L * 1000L
         const val MAX_PIN_ATTEMPTS: Int = 5
         const val PAIR_REQUEST_TTL_MS: Long = 5L * 60L * 1000L
+        const val PAIR_RATE_WINDOW_MS: Long = 60L * 1000L
+        const val MAX_PAIR_REQ_PER_IP_PER_MIN: Int = 5
+        const val MAX_ACTIVE_PENDING_REQUESTS: Int = 10
         const val LAST_SEEN_PERSIST_INTERVAL_MS: Long = 5L * 60L * 1000L
 
         private const val KEY_DEVICE_ID = "relay_device_id"
@@ -573,9 +624,18 @@ class SecurityManager(
             "(?i)(X-Nuvio-Token|Authorization)\\s*[:=]\\s*([^\\r\\n,;]+)"
         )
         private val JSON_SECRET_REGEX = Regex(
-            "(?i)(\"(?:token|streamToken|issuedToken|pin|authorization)\"\\s*:\\s*\")([^\"]*)(\")"
+            "(?i)(\"(?:token|streamToken|issuedToken|pin|authorization|passkey|apikey)\"\\s*:\\s*\")([^\"]*)(\")"
         )
         private val STREAM_PATH_REGEX = Regex("(/stream/)([^/?#\\s]+)(/)")
+        private val QUERY_SECRET_REGEX = Regex(
+            "(?i)([?&](?:passkey|key|token|auth|pin|apikey)=)([^&\\s\"']+)"
+        )
+        private val ANNOUNCE_PASSKEY_REGEX = Regex(
+            "(?i)(/announce/)([a-f0-9]{16,})"
+        )
+        private val MAGNET_TRACKER_REGEX = Regex(
+            "(?i)([?&]tr=)([^&\\s\"']+)"
+        )
         private val EXPANDED_V4_MAPPED_REGEX = Regex(
             "^(?:0{1,4}:){5}ffff:(\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3})$",
             RegexOption.IGNORE_CASE
@@ -663,7 +723,18 @@ class SecurityManager(
             result = STREAM_PATH_REGEX.replace(result) { m ->
                 "${m.groupValues[1]}[REDACTED]${m.groupValues[3]}"
             }
+            result = QUERY_SECRET_REGEX.replace(result) { m ->
+                "${m.groupValues[1]}[REDACTED]"
+            }
+            result = ANNOUNCE_PASSKEY_REGEX.replace(result) { m ->
+                "${m.groupValues[1]}[REDACTED]"
+            }
+            result = MAGNET_TRACKER_REGEX.replace(result) { m ->
+                "${m.groupValues[1]}[REDACTED]"
+            }
             return result
         }
     }
 }
+
+class PairRateLimitException(message: String) : RuntimeException(message)

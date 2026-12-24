@@ -158,36 +158,68 @@ export function createPlayerVideoEventHandlers(video, isTizenAvPlayPlayback) {
       const resumeSeconds = liveSeconds > 0 ? liveSeconds : Number(this.pendingPlaybackRestore?.timeSeconds || 0);
       this.clearPlaybackStallGuard?.();
       try {
-        const failover = await internals.RelayPlaybackCoordinator.tryFailoverOnDisconnect(
-          currentSourceCandidate,
-          resumeSeconds
-        );
-        if (!this.isActiveMountToken(mountToken)) {
-          return;
-        }
-        if (failover?.status === "failover" && failover.stream?.url) {
-          if (currentSourceCandidate) {
-            Object.assign(currentSourceCandidate, failover.stream);
-          }
-          this.streamCandidates = (this.streamCandidates || []).map((entry) =>
-            currentSourceCandidate && entry.id === currentSourceCandidate.id ? { ...entry, ...failover.stream } : entry
+        const decision = typeof internals.RelaySelfHealer?.decideRecovery === "function"
+          ? internals.RelaySelfHealer.decideRecovery({
+              mediaErrorCode,
+              avplayError,
+              errorDetail: playbackErrorDetail,
+              torrentStat: internals.RelayPlaybackCoordinator.getLastTorrentStat?.() || null,
+              phoneStatus: internals.RelayPlaybackCoordinator.getLastPhoneStatus?.() || null,
+              phoneHealthy: false
+            })
+          : { action: "FAILOVER_BACKUP_PHONE" };
+
+        if (decision.action === "FAILOVER_BACKUP_PHONE" || decision.action === "RECONNECT_SAME_PHONE") {
+          const failover = await internals.RelayPlaybackCoordinator.tryFailoverOnDisconnect(
+            currentSourceCandidate,
+            resumeSeconds
           );
-          this.pendingPlaybackRestore = {
-            timeSeconds: failover.resumeSeconds,
-            paused: this.paused,
-            attempts: 0,
-            lastAttemptAt: 0
-          };
-          this.lastPlaybackErrorAt = 0;
-          this.loadingVisible = true;
-          this.updateLoadingVisibility?.();
-          void this.playStreamByUrl(failover.stream.url, {
-            preservePanel: true,
-            preservePendingRestore: true,
-            sourceCandidate: failover.stream,
-            mountToken
-          });
-          return;
+          if (!this.isActiveMountToken(mountToken)) {
+            return;
+          }
+          if (failover?.status === "failover" && failover.stream?.url) {
+            if (currentSourceCandidate) {
+              Object.assign(currentSourceCandidate, failover.stream);
+            }
+            this.streamCandidates = (this.streamCandidates || []).map((entry) =>
+              currentSourceCandidate && entry.id === currentSourceCandidate.id ? { ...entry, ...failover.stream } : entry
+            );
+            this.pendingPlaybackRestore = {
+              timeSeconds: failover.resumeSeconds,
+              paused: this.paused,
+              attempts: 0,
+              lastAttemptAt: 0
+            };
+            this.lastPlaybackErrorAt = 0;
+            this.loadingVisible = true;
+            this.updateLoadingVisibility?.();
+            void this.playStreamByUrl(failover.stream.url, {
+              preservePanel: true,
+              preservePendingRestore: true,
+              sourceCandidate: failover.stream,
+              mountToken
+            });
+            return;
+          }
+          // Bounded same-phone reconnect when no backup phone switched over
+          if (decision.action === "RECONNECT_SAME_PHONE" && errorPlaybackUrl) {
+            this.pendingPlaybackRestore = {
+              timeSeconds: resumeSeconds,
+              paused: this.paused,
+              attempts: 0,
+              lastAttemptAt: 0
+            };
+            this.lastPlaybackErrorAt = 0;
+            this.loadingVisible = true;
+            this.updateLoadingVisibility?.();
+            void this.playStreamByUrl(errorPlaybackUrl, {
+              preservePanel: true,
+              preservePendingRestore: true,
+              sourceCandidate: currentSourceCandidate,
+              mountToken
+            });
+            return;
+          }
         }
       } catch (_) {
       } finally {

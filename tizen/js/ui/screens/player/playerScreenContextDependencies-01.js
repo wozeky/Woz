@@ -546,6 +546,7 @@ export {
   PAUSE_OVERLAY_DELAY_MS,
   RelaySettingsStore,
   RelayPlaybackCoordinator,
+  RelaySelfHealer,
   evaluatePlaybackRisks,
   isTrackCompatibleWithTizenAvPlay,
   selectBestCompatibleAudioTrack
@@ -553,6 +554,7 @@ export {
 
 import { RelaySettingsStore } from "../../../core/relay/relaySettingsStore.js";
 import { RelayPlaybackCoordinator } from "../../../core/relay/relayPlaybackCoordinator.js";
+import { RelaySelfHealer } from "../../../core/relay/relaySelfHealer.js";
 import {
   evaluatePlaybackRisks,
   isTrackCompatibleWithTizenAvPlay,

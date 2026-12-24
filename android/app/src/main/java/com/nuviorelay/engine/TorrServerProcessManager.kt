@@ -22,7 +22,9 @@ import kotlin.math.pow
 class TorrServerProcessManager(
     private val context: Context,
     private val diagnostics: DiagnosticsCollector,
-    private val configProvider: () -> RelayConfig
+    private val configProvider: () -> RelayConfig,
+    private val activeStreamsProvider: () -> Int = { 0 },
+    private val resolvedSettingsProvider: (RelayConfig) -> com.nuviorelay.core.ResolvedEngineSettings = { it.resolve() }
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -34,6 +36,15 @@ class TorrServerProcessManager(
 
     @Volatile
     private var restartCount = 0
+
+    @Volatile
+    private var healthySinceMs = 0L
+
+    @Volatile
+    private var pendingConfig: RelayConfig? = null
+
+    @Volatile
+    private var pendingSettingsOverride: com.nuviorelay.core.ResolvedEngineSettings? = null
 
     private var watchdogJob: Job? = null
 
@@ -61,6 +72,8 @@ class TorrServerProcessManager(
     fun start(): Boolean {
         stopping = false
         restartCount = 0
+        pendingConfig = null
+        pendingSettingsOverride = null
         diagnostics.updateMetrics { it.copy(engineRestarts = 0, lastError = null) }
         val ok = launchAndWaitReady()
         if (ok) {
@@ -71,8 +84,11 @@ class TorrServerProcessManager(
 
     fun stop() {
         stopping = true
+        pendingConfig = null
+        pendingSettingsOverride = null
         watchdogJob?.cancel()
         watchdogJob = null
+        healthySinceMs = 0L
         _ready.value = false
         diagnostics.updateMetrics { it.copy(engineReady = false) }
         try {
@@ -83,20 +99,43 @@ class TorrServerProcessManager(
         diagnostics.info(TAG, "TorrServer stopped")
     }
 
-    fun applyConfig(config: RelayConfig): Boolean {
+    fun hasPendingConfig(): Boolean = pendingConfig != null || pendingSettingsOverride != null
+
+    fun applyConfig(
+        config: RelayConfig,
+        activeStreams: Int = activeStreamsProvider(),
+        settingsOverride: com.nuviorelay.core.ResolvedEngineSettings? = null
+    ): Boolean {
         if (!_ready.value) return false
-        val desiredSets = EngineProfileMapper.toBtSetsJson(config, cacheDir.absolutePath)
+        val resolved = settingsOverride ?: resolvedSettingsProvider(config)
+        val desiredSets = EngineProfileMapper.toBtSetsJson(config, cacheDir.absolutePath, resolved)
         val currentSets = client.getSettings()
         if (currentSets != null && btRelevantSettingsEqual(currentSets, desiredSets)) {
+            pendingConfig = null
+            pendingSettingsOverride = null
             diagnostics.info(TAG, "BTSets unchanged; skipping settings update")
             return true
         }
-        val body = EngineProfileMapper.toSettingsRequestBody(config, cacheDir.absolutePath)
-        val ok = client.updateSettings(body)
-        if (ok) {
+        // CRITICAL (verified from YouROK/TorrServer@MatriX.152 apihelper.go:SetSettings):
+        // POST /settings drops ALL active torrents and disconnects BT client for ~2s.
+        // Defer updates until idle so active playback is never interrupted.
+        if (activeStreams > 0) {
+            pendingConfig = config
+            pendingSettingsOverride = resolved
             diagnostics.info(
                 TAG,
-                "Applied BTSets profile=${config.cacheProfile.name} cache=${config.resolve().cacheMb}MB disk=${config.useDiskCache}"
+                "Deferring BTSets update until idle (activeStreams=$activeStreams, profile=${config.cacheProfile.name}, cache=${resolved.cacheMb}MB)"
+            )
+            return true
+        }
+        val body = EngineProfileMapper.toSettingsRequestBody(config, cacheDir.absolutePath, resolved)
+        val ok = client.updateSettings(body)
+        if (ok) {
+            pendingConfig = null
+            pendingSettingsOverride = null
+            diagnostics.info(
+                TAG,
+                "Applied BTSets profile=${config.cacheProfile.name} cache=${resolved.cacheMb}MB conn=${resolved.connectionsLimit} disk=${resolved.useDiskCache}"
             )
         } else {
             diagnostics.warn(TAG, "Failed to apply BTSets settings to TorrServer")
@@ -104,9 +143,16 @@ class TorrServerProcessManager(
         return ok
     }
 
+    fun flushPendingConfigIfIdle(activeStreams: Int = activeStreamsProvider()): Boolean {
+        if (activeStreams > 0 || !_ready.value) return false
+        val cfg = pendingConfig ?: return false
+        val override = pendingSettingsOverride
+        return applyConfig(cfg, activeStreams = 0, settingsOverride = override)
+    }
+
     private fun btRelevantSettingsEqual(current: org.json.JSONObject, desired: org.json.JSONObject): Boolean {
         val longKeys = listOf("CacheSize")
-        val intKeys = listOf("ReaderReadAHead", "PreloadCache", "ConnectionsLimit", "UploadRateLimit")
+        val intKeys = listOf("ReaderReadAHead", "PreloadCache", "ConnectionsLimit", "UploadRateLimit", "TorrentDisconnectTimeout")
         val boolKeys = listOf("UseDisk", "RemoveCacheOnDrop", "DisableUpload", "EnableBonjour")
         val stringKeys = listOf("TorrentsSavePath")
 
@@ -211,14 +257,16 @@ class TorrServerProcessManager(
                         break
                     }
                     _ready.value = true
+                    healthySinceMs = System.currentTimeMillis()
                     diagnostics.updateMetrics { it.copy(engineReady = true, lastError = null) }
                     diagnostics.info(TAG, "TorrServer ready on loopback 127.0.0.1:${config.enginePort}")
-                    applyConfig(config)
+                    applyConfig(config, activeStreams = 0)
                     return true
                 }
                 Thread.sleep(250L)
             }
             _ready.value = false
+            healthySinceMs = 0L
             diagnostics.updateMetrics { it.copy(engineReady = false, lastError = "TorrServer start timeout") }
             destroyProcess()
             false
@@ -226,6 +274,7 @@ class TorrServerProcessManager(
             val msg = "Failed to launch TorrServer: ${e.message}"
             diagnostics.error(TAG, msg)
             _ready.value = false
+            healthySinceMs = 0L
             diagnostics.updateMetrics { it.copy(engineReady = false, lastError = msg) }
             false
         }
@@ -250,23 +299,65 @@ class TorrServerProcessManager(
     private fun startWatchdog() {
         watchdogJob?.cancel()
         watchdogJob = scope.launch {
+            var cycle = 0
+            var unresponsiveStreak = 0
             while (isActive && !stopping) {
                 delay(2_000L)
+                cycle++
                 val proc = process
-                if (proc == null || !proc.isAlive) {
+                val dead = proc == null || !proc.isAlive
+
+                var frozen = false
+                if (!dead && cycle % FREEZE_PROBE_EVERY_CYCLES == 0) {
+                    val echoOk = monitorClient.echo()
+                    val apiOk = echoOk && try {
+                        monitorClient.listTorrents()
+                        true
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (!echoOk || !apiOk) {
+                        unresponsiveStreak++
+                        diagnostics.warn(
+                            TAG,
+                            "TorrServer responsiveness probe failed ($unresponsiveStreak/$MAX_UNRESPONSIVE_PROBES)"
+                        )
+                        if (unresponsiveStreak >= MAX_UNRESPONSIVE_PROBES) {
+                            frozen = true
+                        }
+                    } else {
+                        unresponsiveStreak = 0
+                        if (healthySinceMs > 0L &&
+                            restartCount > 0 &&
+                            System.currentTimeMillis() - healthySinceMs >= RESTART_RESET_UPTIME_MS
+                        ) {
+                            restartCount = 0
+                            diagnostics.info(TAG, "TorrServer healthy for 10m; reset restart backoff counter")
+                        }
+                    }
+                }
+
+                if (dead || frozen) {
                     _ready.value = false
+                    healthySinceMs = 0L
+                    unresponsiveStreak = 0
                     diagnostics.updateMetrics { it.copy(engineReady = false) }
                     if (stopping) break
                     if (restartCount >= MAX_RESTARTS) {
-                        val msg = "TorrServer crashed $MAX_RESTARTS times; giving up"
+                        val reason = if (frozen) "unresponsive" else "crashed"
+                        val msg = "TorrServer $reason $MAX_RESTARTS times; giving up"
                         diagnostics.error(TAG, msg)
                         diagnostics.updateMetrics { it.copy(lastError = msg) }
                         break
                     }
                     restartCount++
                     val backoffMs = (1_000L * 2.0.pow(restartCount - 1)).toLong().coerceAtMost(8_000L)
-                    diagnostics.warn(TAG, "TorrServer exited unexpectedly; restart #$restartCount in ${backoffMs}ms")
+                    val causeLabel = if (frozen) "appears frozen (API unresponsive)" else "exited unexpectedly"
+                    diagnostics.warn(TAG, "TorrServer $causeLabel; restart #$restartCount in ${backoffMs}ms")
                     diagnostics.updateMetrics { it.copy(engineRestarts = restartCount) }
+                    if (frozen) {
+                        destroyProcess()
+                    }
                     delay(backoffMs)
                     if (!stopping) {
                         launchAndWaitReady()
@@ -299,6 +390,9 @@ class TorrServerProcessManager(
         private const val TAG = "EngineMgr"
         private const val BINARY_NAME = "libtorrserver.so"
         private const val START_TIMEOUT_MS = 15_000L
-        private const val MAX_RESTARTS = 3
+        private const val MAX_RESTARTS = 4
+        private const val FREEZE_PROBE_EVERY_CYCLES = 5
+        private const val MAX_UNRESPONSIVE_PROBES = 3
+        private const val RESTART_RESET_UPTIME_MS = 10L * 60L * 1000L
     }
 }

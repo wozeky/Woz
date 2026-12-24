@@ -187,7 +187,36 @@ class RelayGatewayServerTest {
         assertEquals(securityManager.deviceId, json.getString("deviceId"))
         assertEquals("Test Relay Phone", json.getString("deviceName"))
         assertEquals(1, json.getInt("protocolVersion"))
+        assertEquals(2, json.getInt("apiRevision"))
+        assertTrue(json.has("capabilities"))
+        assertFalse(json.has("pairedDeviceFingerprints"))
         assertTrue(json.getBoolean("engineReady"))
+    }
+
+    @Test
+    fun torrentStatIncludesHealthTelemetry() {
+        val pin = securityManager.generatePin()
+        val token = JSONObject(
+            httpRequest(
+                "POST",
+                "/api/v1/pair/request",
+                body = JSONObject().put("tvId", "tv-stat").put("tvName", "TV").put("pin", pin).toString()
+            ).bodyString()
+        ).getString("token")
+        val statResp = httpRequest(
+            "GET",
+            "/api/v1/torrents/stat?hash=$testHash",
+            headers = mapOf("X-Nuvio-Token" to token)
+        )
+        assertEquals(200, statResp.code)
+        val json = JSONObject(statResp.bodyString())
+        assertTrue(json.has("runwaySec"))
+        assertTrue(json.has("predictedStallSec"))
+        assertTrue(json.has("diagnosis"))
+        assertTrue(json.has("upstreamWaitAvgMs"))
+        assertTrue(json.has("downstreamWaitAvgMs"))
+        assertTrue(json.has("ewmaFastDlBps"))
+        assertTrue(json.has("mpcDlBps"))
     }
 
     @Test

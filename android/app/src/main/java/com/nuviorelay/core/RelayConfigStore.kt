@@ -31,7 +31,7 @@ class RelayConfigStore(context: Context) {
 
     private fun load(): RelayConfig {
         return RelayConfig(
-            cacheProfile = CacheProfile.fromName(prefs.getString(KEY_CACHE_PROFILE, CacheProfile.BALANCED.name)),
+            cacheProfile = CacheProfile.fromName(prefs.getString(KEY_CACHE_PROFILE, CacheProfile.AUTO.name)),
             customCacheMb = prefs.getInt(KEY_CUSTOM_CACHE_MB, 192),
             customReadAheadPct = prefs.getInt(KEY_CUSTOM_READ_AHEAD, 95),
             customPreloadPct = prefs.getInt(KEY_CUSTOM_PRELOAD, 12),
@@ -40,6 +40,8 @@ class RelayConfigStore(context: Context) {
             removeCacheOnDrop = prefs.getBoolean(KEY_REMOVE_ON_DROP, true),
             idleShutdownMinutes = prefs.getInt(KEY_IDLE_MINUTES, 30),
             blockOnMobileData = prefs.getBoolean(KEY_BLOCK_MOBILE, true),
+            thermalAutoThrottle = prefs.getBoolean(KEY_THERMAL_AUTO_THROTTLE, true),
+            enableMdnsDiscovery = prefs.getBoolean(KEY_ENABLE_MDNS, false),
             deviceName = prefs.getString(KEY_DEVICE_NAME, null)
                 ?.takeIf { it.isNotBlank() }
                 ?: RelayConfig.defaultDeviceName(),
@@ -62,6 +64,8 @@ class RelayConfigStore(context: Context) {
             .putBoolean(KEY_REMOVE_ON_DROP, cfg.removeCacheOnDrop)
             .putInt(KEY_IDLE_MINUTES, cfg.idleShutdownMinutes)
             .putBoolean(KEY_BLOCK_MOBILE, cfg.blockOnMobileData)
+            .putBoolean(KEY_THERMAL_AUTO_THROTTLE, cfg.thermalAutoThrottle)
+            .putBoolean(KEY_ENABLE_MDNS, cfg.enableMdnsDiscovery)
             .putString(KEY_DEVICE_NAME, cfg.deviceName)
             .putString(KEY_LANGUAGE, cfg.languageOverride)
             .putBoolean(KEY_ENABLE_UPLOAD, cfg.enableUpload)
@@ -98,6 +102,8 @@ class RelayConfigStore(context: Context) {
         private const val KEY_REMOVE_ON_DROP = "remove_cache_on_drop"
         private const val KEY_IDLE_MINUTES = "idle_shutdown_minutes"
         private const val KEY_BLOCK_MOBILE = "block_on_mobile_data"
+        private const val KEY_THERMAL_AUTO_THROTTLE = "thermal_auto_throttle"
+        private const val KEY_ENABLE_MDNS = "enable_mdns_discovery"
         private const val KEY_DEVICE_NAME = "device_name"
         private const val KEY_LANGUAGE = "language_override"
         private const val KEY_ENABLE_UPLOAD = "enable_upload"

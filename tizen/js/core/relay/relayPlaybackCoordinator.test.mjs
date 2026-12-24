@@ -278,22 +278,22 @@ test("getActiveTorrentStat maps Relay stats to EngineFS shape and clamps streamP
       };
     }
   });
-  assert.deepEqual(mapped, {
-    downloadSpeed: 5000000,
-    uploadSpeed: 120000,
-    peers: 9,
-    seeds: 4,
-    downloaded: 12000000,
-    streamProgress: 1,
-    activePeers: 9,
-    totalPeers: 24,
-    cacheUsedBytes: 50000000,
-    cacheCapacityBytes: 200000000
-  });
+  assert.equal(mapped.downloadSpeed, 5000000);
+  assert.equal(mapped.uploadSpeed, 120000);
+  assert.equal(mapped.peers, 9);
+  assert.equal(mapped.seeds, 4);
+  assert.equal(mapped.downloaded, 12000000);
+  assert.equal(mapped.streamProgress, 1);
+  assert.equal(mapped.activePeers, 9);
+  assert.equal(mapped.totalPeers, 24);
+  assert.equal(mapped.cacheUsedBytes, 50000000);
+  assert.equal(mapped.cacheCapacityBytes, 200000000);
+  assert.equal(mapped.predictedStallSec, -1);
+  assert.equal(mapped.headOfLineBlocked, false);
   assert.deepEqual(coordinator.getLastTorrentStat(), mapped);
 });
 
-test("dropOnPageExit sends authenticated keepalive POST and recordPlaybackRisks stores copy", async () => {
+test("dropOnPageExit sends authenticated keepalive POST with sessionId and recordPlaybackRisks stores copy", async () => {
   const coordinator = createRelayPlaybackCoordinator();
   const store = makeStore();
   await coordinator.resolveTorrentStream(
@@ -321,7 +321,10 @@ test("dropOnPageExit sends authenticated keepalive POST and recordPlaybackRisks 
   assert.equal(calls[0].options.keepalive, true);
   assert.equal(calls[0].options.headers["X-Nuvio-Token"], "tok-1");
   assert.equal(calls[0].options.headers["Content-Type"], "application/json");
-  assert.deepEqual(JSON.parse(calls[0].options.body), { hash: SAMPLE_HASH });
+  const parsedBody = JSON.parse(calls[0].options.body);
+  assert.equal(parsedBody.hash, SAMPLE_HASH);
+  assert.equal(typeof parsedBody.sessionId, "string");
+  assert.ok(parsedBody.sessionId.startsWith("sess-"));
 
   const inputRisks = [{ category: "CODEC_AUDIO_UNSUPPORTED", severity: "warning", title: "TrueHD" }];
   coordinator.recordPlaybackRisks(inputRisks);
@@ -329,4 +332,59 @@ test("dropOnPageExit sends authenticated keepalive POST and recordPlaybackRisks 
   assert.deepEqual(coordinator.getLastPlaybackRisks(), [
     { category: "CODEC_AUDIO_UNSUPPORTED", severity: "warning", title: "TrueHD" }
   ]);
+});
+
+test("resolveTorrentStream cascades to backup phone when primary prepare fails", async () => {
+  const coordinator = createRelayPlaybackCoordinator();
+  const store = makeStore();
+  const phones = store.get().pairedPhones;
+  const tried = [];
+  const res = await coordinator.resolveTorrentStream(
+    { infoHash: SAMPLE_HASH, fileIdx: 0, behaviorHints: { filename: "Movie.2160p.mkv" } },
+    {},
+    {
+      store,
+      findReadyPairedPhone: async () => ({ selected: phones[0], online: phones.map((p) => ({ ...p, engineReady: true })) }),
+      prepareTorrent: async (phone, req) => {
+        tried.push(phone.deviceId);
+        assert.equal(req.hintFilename, "Movie.2160p.mkv");
+        assert.ok(String(req.sessionId || "").startsWith("sess-"));
+        if (phone.deviceId === "p1") {
+          throw new Error("primary prepare 502");
+        }
+        return { streamUrl: `http://${phone.lastIp}:8765/stream/tok2/${SAMPLE_HASH}/1/Movie.2160p.mkv`, fileIdx: 0, sessionId: req.sessionId };
+      }
+    }
+  );
+  assert.equal(res.action, "resolved");
+  assert.equal(res.phone.deviceId, "p2");
+  assert.deepEqual(tried, ["p1", "p2"]);
+});
+
+test("tryFailoverOnDisconnect requires two failed health probes before switching", async () => {
+  const coordinator = createRelayPlaybackCoordinator();
+  const store = makeStore();
+  const p1 = store.get().pairedPhones[0];
+  let pingCalls = 0;
+  const res = await coordinator.tryFailoverOnDisconnect(
+    {
+      infoHash: SAMPLE_HASH,
+      tizenP2p: { baseUrlKind: "nuvio-relay", relayDeviceId: p1.deviceId, relayDeviceName: p1.name, infoHash: SAMPLE_HASH, fileIdx: 0 }
+    },
+    120,
+    {
+      store,
+      pingPhone: async () => {
+        pingCalls += 1;
+        if (pingCalls === 1) throw new Error("transient drop");
+        return { deviceId: p1.deviceId, engineReady: true };
+      },
+      findReadyPairedPhone: async () => {
+        throw new Error("should not failover when second probe succeeds");
+      }
+    }
+  );
+  assert.equal(res.status, "unavailable");
+  assert.equal(res.reason, "primary_still_healthy");
+  assert.equal(pingCalls, 2);
 });

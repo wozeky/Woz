@@ -222,10 +222,10 @@ jobs:
             SIGNING_LINE="- **Android APK signing:** Release signing secrets were not configured; any \`release\` APK uses Gradle debug-signed fallback (for testing/sideloading only)."
           fi
           cat <<EOF > dist/RELEASE_NOTES.md
-          ## Nuvio Relay Release
+          ## Nuvio Relay v2.0.0 Release
 
           ### Pinned Upstreams (GPL-3.0)
-          - **NuvioTVSmart:** \`1.8.1\` (commit \`b7055e80328d8dab83e146dd1f697e84b248d6e5\`)
+          - **NuvioTVSmart:** \`1.8.1\` (fork version \`2.0.0\`, base commit \`b7055e80328d8dab83e146dd1f697e84b248d6e5\`)
           - **TorrServer:** \`MatriX.152\` (\`TorrServer-android-arm64\`, SHA-256 \`168045641261c30cef6ce035ad0d14cda74b143f242f844a0733b04680401522\`, 16 KB ELF verified)
 
           ### Assets

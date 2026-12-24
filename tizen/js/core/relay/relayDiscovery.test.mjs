@@ -219,3 +219,74 @@ test("discoverAllLanPhones scans multiple subnets and only persists lastSubnetPr
   assert.equal(abortedFound.length, 1);
   assert.equal(store.get().lastSubnetPrefix, "192.168.0");
 });
+
+test("Layer 1 handles mutual DHCP IP swap without subnet scan", async () => {
+  resetDiscoveryState();
+  const store = makeStore([
+    { deviceId: "phone-a", name: "Phone A", lastIp: "192.168.1.10", port: 8765, token: "ta", priority: 0 },
+    { deviceId: "phone-b", name: "Phone B", lastIp: "192.168.1.20", port: 8765, token: "tb", priority: 1 }
+  ]);
+  const res = await findReadyPairedPhone({
+    store,
+    allowSubnetScan: true,
+    allowUdpDiscovery: false,
+    pingImpl: async (ip) => {
+      if (ip === "192.168.1.10") return { deviceId: "phone-b", deviceName: "Phone B", port: 8765, engineReady: true, latencyMs: 5 };
+      if (ip === "192.168.1.20") return { deviceId: "phone-a", deviceName: "Phone A", port: 8765, engineReady: true, latencyMs: 8 };
+      throw new Error("should not scan subnet");
+    }
+  });
+  assert.equal(res.scannedSubnet, null);
+  assert.equal(res.online.length, 2);
+  assert.equal(res.selected?.deviceId, "phone-a");
+  assert.equal(res.selected?.lastIp, "192.168.1.20");
+  assert.equal(store.get().pairedPhones.find((p) => p.deviceId === "phone-b")?.lastIp, "192.168.1.10");
+});
+
+test("unready phone in Layer 1 does not block discovering ready backup in Layer 2", async () => {
+  resetDiscoveryState();
+  const store = makeStore([
+    { deviceId: "phone-unready", name: "Unready", lastIp: "192.168.1.10", port: 8765, token: "t1", priority: 0 },
+    { deviceId: "phone-ready", name: "Ready Backup", lastIp: "192.168.1.20", port: 8765, token: "t2", priority: 1 }
+  ]);
+  const early = [];
+  const res = await findReadyPairedPhone({
+    store,
+    subnetPrefix: "192.168.1",
+    allowSubnetScan: true,
+    allowUdpDiscovery: false,
+    concurrency: 16,
+    onDeviceFound: (dev) => early.push(dev.deviceId),
+    pingImpl: async (ip) => {
+      if (ip === "192.168.1.10") return { deviceId: "phone-unready", deviceName: "Unready", port: 8765, engineReady: false, latencyMs: 4 };
+      if (ip === "192.168.1.150") return { deviceId: "phone-ready", deviceName: "Ready Backup", port: 8765, engineReady: true, latencyMs: 9 };
+      throw new Error("timeout");
+    }
+  });
+  assert.equal(res.selected?.deviceId, "phone-ready");
+  assert.equal(res.selected?.lastIp, "192.168.1.150");
+  assert.ok(early.includes("phone-ready"));
+  assert.equal(res.diagnostics?.reason, "OK");
+});
+
+test("buildSmartHostList expands /23, skips TV IP and gateway, and caps at 768", async () => {
+  const { buildSmartHostList, diagnoseLanDiscovery } = await import("./relayDiscovery.js");
+  const list = buildSmartHostList({
+    ip: "192.168.0.50",
+    subnetMask: "255.255.254.0",
+    prefixLength: 23,
+    prefix: "192.168.0",
+    gateway: "192.168.0.1"
+  });
+  assert.ok(list.length <= 768);
+  assert.ok(!list.includes("192.168.0.50"));
+  assert.ok(!list.includes("192.168.0.1"));
+  assert.ok(list.some((ip) => ip.startsWith("192.168.1.")));
+
+  const diag = await diagnoseLanDiscovery({
+    store: makeStore([]),
+    allowUdpDiscovery: false,
+    runtime: { webapis: { network: { getIp: () => "192.168.1.50", isConnectedToGateway: () => false } } }
+  });
+  assert.equal(diag.reason, "TV_OFFLINE");
+});

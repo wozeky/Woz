@@ -1430,6 +1430,168 @@ function createPluginHttpServer(options) {
       });
       return;
     }
+    if (request.url === "/relay-network-info" && request.method === "GET") {
+      try {
+        var osMod = loadRuntimeModule("os");
+        var ifaces = osMod.networkInterfaces ? osMod.networkInterfaces() : {};
+        var list = [];
+        var names = Object.keys(ifaces || {});
+        for (var ni = 0; ni < names.length; ni += 1) {
+          var ifaceName = names[ni];
+          var addrs = ifaces[ifaceName] || [];
+          for (var ai = 0; ai < addrs.length; ai += 1) {
+            var info = addrs[ai];
+            if (!info || info.internal) continue;
+            var family = String(info.family || "");
+            if (family !== "IPv4" && family !== "4") continue;
+            var ipStr = String(info.address || "");
+            if (!/^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(ipStr)) continue;
+            list.push({
+              iface: ifaceName,
+              ip: ipStr,
+              netmask: String(info.netmask || "255.255.255.0"),
+              cidr: info.cidr ? String(info.cidr) : ""
+            });
+          }
+        }
+        send(response, 200, {
+          returnValue: true,
+          interfaces: list,
+          primary: list.length ? list[0] : null
+        });
+      } catch (err) {
+        send(response, 500, {
+          returnValue: false,
+          errorText: String((err && err.message) || "network info failed")
+        });
+      }
+      return;
+    }
+    if (request.url === "/relay-discover" && request.method === "POST") {
+      readBody(request, function (bodyError, payload) {
+        if (bodyError) return send(response, 400, { returnValue: false, errorText: bodyError.message });
+        var rawTimeout = Number((payload && payload.timeoutMs) || 1200);
+        var timeoutMs = Math.max(300, Math.min(2000, isFinite(rawTimeout) ? Math.floor(rawTimeout) : 1200));
+        var rawPort = Number((payload && payload.port) || 8766);
+        var udpPort = rawPort >= 1 && rawPort <= 65535 ? Math.floor(rawPort) : 8766;
+        var extraTargets = payload && Array.isArray(payload.targets) ? payload.targets : [];
+        var probeMsg = bufferFrom("NUVIO_DISCOVER_V2", "utf8");
+        var foundMap = {};
+        var foundList = [];
+        var finished = false;
+        var udpSocket = null;
+        var timer = null;
+
+        function computeBroadcast(ipVal, maskVal) {
+          var ipP = String(ipVal || "").split(".");
+          var mP = String(maskVal || "").split(".");
+          if (ipP.length !== 4 || mP.length !== 4) return "";
+          var out = [];
+          for (var k = 0; k < 4; k += 1) {
+            var iv = Number(ipP[k]);
+            var mv = Number(mP[k]);
+            if (!isFinite(iv) || !isFinite(mv) || iv < 0 || iv > 255 || mv < 0 || mv > 255) return "";
+            out.push(String((iv & mv) | (~mv & 255)));
+          }
+          return out.join(".");
+        }
+
+        function finishDiscover(errMsg) {
+          if (finished) return;
+          finished = true;
+          if (timer) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          if (udpSocket) {
+            try {
+              udpSocket.close();
+            } catch (_) {}
+            udpSocket = null;
+          }
+          if (errMsg) {
+            send(response, 503, { returnValue: false, errorText: errMsg, devices: foundList });
+          } else {
+            send(response, 200, { returnValue: true, devices: foundList, port: udpPort, timeoutMs: timeoutMs });
+          }
+        }
+
+        try {
+          var dgram = loadRuntimeModule("dgram");
+          var osMod2 = loadRuntimeModule("os");
+          udpSocket = dgram.createSocket("udp4");
+          udpSocket.on("error", function (sockErr) {
+            finishDiscover(String((sockErr && sockErr.message) || "udp socket error"));
+          });
+          udpSocket.on("message", function (msgBuf, rinfo) {
+            if (!rinfo || !rinfo.address) return;
+            var srcIp = String(rinfo.address || "").trim();
+            if (!/^(?:10\.|127\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(srcIp)) return;
+            var parsed = null;
+            try {
+              parsed = JSON.parse(msgBuf.toString("utf8"));
+            } catch (_) {
+              return;
+            }
+            if (!parsed || parsed.type !== "nuvio-relay" || !parsed.deviceId) return;
+            var devId = String(parsed.deviceId).trim();
+            if (!devId || foundMap[devId]) return;
+            foundMap[devId] = true;
+            foundList.push({
+              deviceId: devId,
+              deviceName: String(parsed.deviceName || "Android Phone").trim(),
+              ip: srcIp,
+              port: Number(parsed.port) || 8765,
+              protocolVersion: Number(parsed.protocolVersion) || 1,
+              apiRevision: Number(parsed.apiRevision) || 1,
+              engineReady: parsed.engineReady !== false,
+              activeStreams: Number(parsed.activeStreams) || 0,
+              thermalStatus: String(parsed.thermalStatus || "OK")
+            });
+          });
+          udpSocket.bind(0, function () {
+            try {
+              udpSocket.setBroadcast(true);
+            } catch (_) {}
+            var targets = {};
+            targets["255.255.255.255"] = true;
+            try {
+              var nIfaces = osMod2.networkInterfaces ? osMod2.networkInterfaces() : {};
+              var nNames = Object.keys(nIfaces || {});
+              for (var i1 = 0; i1 < nNames.length; i1 += 1) {
+                var arr = nIfaces[nNames[i1]] || [];
+                for (var j1 = 0; j1 < arr.length; j1 += 1) {
+                  var entry = arr[j1];
+                  if (!entry || entry.internal) continue;
+                  var fam = String(entry.family || "");
+                  if (fam !== "IPv4" && fam !== "4") continue;
+                  var bc = computeBroadcast(entry.address, entry.netmask || "255.255.255.0");
+                  if (bc) targets[bc] = true;
+                }
+              }
+            } catch (_) {}
+            for (var ti = 0; ti < extraTargets.length && ti < 8; ti += 1) {
+              var tIp = String(extraTargets[ti] || "").trim();
+              if (/^(?:10\.|127\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)\d{1,3}(?:\.\d{1,3}){0,2}$/.test(tIp)) {
+                targets[tIp] = true;
+              }
+            }
+            var targetKeys = Object.keys(targets);
+            for (var ki = 0; ki < targetKeys.length; ki += 1) {
+              try {
+                udpSocket.send(probeMsg, 0, probeMsg.length, udpPort, targetKeys[ki]);
+              } catch (_) {}
+            }
+          });
+          timer = setTimeout(function () {
+            finishDiscover(null);
+          }, timeoutMs);
+        } catch (err) {
+          finishDiscover(String((err && err.message) || "udp discovery unavailable"));
+        }
+      });
+      return;
+    }
     if (request.url === "/health" && request.method === "GET") {
       var memory = memoryUsage();
       send(response, 200, {

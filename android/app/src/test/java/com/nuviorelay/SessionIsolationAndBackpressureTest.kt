@@ -1,0 +1,241 @@
+package com.nuviorelay
+
+import com.nuviorelay.core.DiagnosticsCollector
+import com.nuviorelay.core.InMemorySecretStorage
+import com.nuviorelay.core.SecurityManager
+import com.nuviorelay.engine.CacheStat
+import com.nuviorelay.engine.TorrentFileInfo
+import com.nuviorelay.engine.TorrentStat
+import com.nuviorelay.server.DiagnosticsProvider
+import com.nuviorelay.server.EngineBackend
+import com.nuviorelay.server.RelayGatewayServer
+import com.nuviorelay.server.StatusProvider
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
+import java.io.InputStreamReader
+import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.SocketException
+import java.net.URL
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+class SessionIsolationAndBackpressureTest {
+
+    private val hash = "abcdef0123456789abcdef0123456789abcdef01"
+
+    private fun startRangeServer(payload: ByteArray): Pair<ServerSocket, Int> {
+        val ss = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val t = Thread({
+            while (!ss.isClosed) {
+                val c = try { ss.accept() } catch (_: SocketException) { break }
+                Thread {
+                    c.use { s ->
+                        val r = BufferedReader(InputStreamReader(s.getInputStream(), StandardCharsets.ISO_8859_1))
+                        r.readLine() ?: return@use
+                        var range: String? = null
+                        while (true) {
+                            val line = r.readLine() ?: break
+                            if (line.isEmpty()) break
+                            if (line.startsWith("Range:", ignoreCase = true)) range = line.substringAfter(":").trim()
+                        }
+                        val out = s.getOutputStream()
+                        val start = range?.removePrefix("bytes=")?.substringBefore("-")?.toIntOrNull() ?: 0
+                        val end = range?.substringAfter("-")?.toIntOrNull()?.coerceAtMost(payload.lastIndex) ?: payload.lastIndex
+                        val len = (end - start + 1).coerceAtLeast(0)
+                        val hdr = "HTTP/1.1 206 Partial Content\r\nContent-Type: video/x-matroska\r\nAccept-Ranges: bytes\r\nContent-Range: bytes $start-$end/${payload.size}\r\nContent-Length: $len\r\nConnection: close\r\n\r\n"
+                        out.write(hdr.toByteArray(StandardCharsets.ISO_8859_1))
+                        out.write(payload, start, len)
+                        out.flush()
+                    }
+                }.apply { isDaemon = true; start() }
+            }
+        }, "TestUpstream").apply { isDaemon = true; start() }
+        return ss to ss.localPort
+    }
+
+    private fun req(baseUrl: String, method: String, path: String, headers: Map<String, String> = emptyMap(), body: String? = null): Triple<Int, Map<String, String>, String> {
+        val target = if (path.startsWith("http://") || path.startsWith("https://")) path else "$baseUrl$path"
+        val conn = (URL(target).openConnection() as HttpURLConnection).apply {
+            requestMethod = method
+            connectTimeout = 5_000
+            readTimeout = 5_000
+            useCaches = false
+            headers.forEach { (k, v) -> setRequestProperty(k, v) }
+            if (body != null) {
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+                outputStream.use { it.write(body.toByteArray(StandardCharsets.UTF_8)) }
+            }
+        }
+        return try {
+            val code = conn.responseCode
+            val s = if (code in 200..399) conn.inputStream else conn.errorStream
+            val text = s?.use { inp ->
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(4096)
+                while (true) {
+                    val n = inp.read(buf)
+                    if (n <= 0) break
+                    out.write(buf, 0, n)
+                }
+                out.toString("UTF-8")
+            }.orEmpty()
+            val hdrs = mutableMapOf<String, String>()
+            conn.headerFields.forEach { (k, v) -> if (k != null && v.isNotEmpty()) hdrs[k] = v.joinToString(",") }
+            Triple(code, hdrs, text)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    @Test
+    fun twoTvsSharingHashDropEngineOnlyWhenLastSessionLeaves() {
+        val payload = ByteArray(16_384) { (it % 251).toByte() }
+        val (upstream, upPort) = startRangeServer(payload)
+        val dropCalls = AtomicInteger(0)
+        val sec = SecurityManager(InMemorySecretStorage())
+        val diag = DiagnosticsCollector()
+        val backend = object : EngineBackend {
+            override fun isReady() = true
+            override fun addTorrent(link: String, title: String?) = TorrentStat(
+                hash = hash,
+                title = "Movie",
+                stat = 3,
+                statString = "Working",
+                downloadSpeedBps = 1_000_000L,
+                uploadSpeedBps = 0L,
+                connectedSeeders = 5,
+                activePeers = 10,
+                totalPeers = 20,
+                preloadSize = 1000L,
+                preloadedBytes = 1000L,
+                torrentSize = payload.size.toLong(),
+                files = listOf(TorrentFileInfo(1, "movie.mkv", payload.size.toLong()))
+            )
+            override fun getTorrentStat(hash: String) = addTorrent("", null)
+            override fun dropTorrent(hash: String): Boolean {
+                dropCalls.incrementAndGet()
+                return true
+            }
+            override fun getCacheStat(hash: String) = CacheStat(1024L, 4096L)
+            override fun preloadTorrent(hash: String, fileIdx: Int, fileName: String) = true
+            override fun buildStreamUrl(hash: String, fileIdx: Int, fileName: String) = "http://127.0.0.1:$upPort/stream"
+        }
+        val gw = RelayGatewayServer(
+            port = 0,
+            deviceNameProvider = { "Relay" },
+            securityManager = sec,
+            engineBackend = backend,
+            statusProvider = object : StatusProvider { override fun getStatusJson(activeStreams: Int, lanSpeedBps: Long) = JSONObject().put("engineReady", true) },
+            diagnosticsProvider = object : DiagnosticsProvider {
+                override fun getDiagnosticsJson() = JSONObject()
+                override fun log(level: String, tag: String, message: String) { diag.log(level, tag, message) }
+            },
+            bindAddress = InetAddress.getByName("127.0.0.1")
+        )
+        gw.start()
+        try {
+            val base = "http://127.0.0.1:${gw.actualPort}"
+            val pin1 = sec.generatePin()
+            val tok1 = JSONObject(req(base, "POST", "/api/v1/pair/request", body = JSONObject().put("tvId", "tv-1").put("tvName", "Living").put("pin", pin1).toString()).third).getString("token")
+            val pin2 = sec.generatePin()
+            val tok2 = JSONObject(req(base, "POST", "/api/v1/pair/request", body = JSONObject().put("tvId", "tv-2").put("tvName", "Bedroom").put("pin", pin2).toString()).third).getString("token")
+
+            val prep1 = JSONObject(req(base, "POST", "/api/v1/torrents/prepare", mapOf("X-Nuvio-Token" to tok1), JSONObject().put("infoHash", hash).put("sessionId", "s-tv1").put("preload", false).toString()).third)
+            val prep2 = JSONObject(req(base, "POST", "/api/v1/torrents/prepare", mapOf("X-Nuvio-Token" to tok2), JSONObject().put("infoHash", hash).put("sessionId", "s-tv2").put("preload", false).toString()).third)
+
+            // TV 1 drops -> engine must remain active for TV 2
+            val drop1 = JSONObject(req(base, "POST", "/api/v1/torrents/drop", mapOf("X-Nuvio-Token" to tok1), JSONObject().put("hash", hash).put("sessionId", "s-tv1").toString()).third)
+            assertFalse(drop1.getBoolean("engineDropped"))
+            assertEquals(1, drop1.getInt("remainingSessions"))
+            assertEquals(0, dropCalls.get())
+
+            // TV 2 stream must still return 206
+            val stream2 = req(base, "GET", prep2.getString("streamUrl"), mapOf("Range" to "bytes=0-127"))
+            assertEquals(206, stream2.first)
+            // TV 1 stream is revoked
+            assertEquals(401, req(base, "GET", prep1.getString("streamUrl")).first)
+
+            // TV 2 drops -> now engine torrent drops
+            val drop2 = JSONObject(req(base, "POST", "/api/v1/torrents/drop", mapOf("X-Nuvio-Token" to tok2), JSONObject().put("hash", hash).put("sessionId", "s-tv2").toString()).third)
+            assertTrue(drop2.getBoolean("engineDropped"))
+            assertEquals(0, drop2.getInt("remainingSessions"))
+            assertEquals(1, dropCalls.get())
+        } finally {
+            gw.stop()
+            upstream.close()
+        }
+    }
+
+    @Test
+    fun saturatedControlPoolReturns503WithRetryAfter() {
+        val blocker = CountDownLatch(1)
+        val entered = CountDownLatch(1)
+        val sec = SecurityManager(InMemorySecretStorage())
+        val backend = object : EngineBackend {
+            override fun isReady() = true
+            override fun addTorrent(link: String, title: String?) = null
+            override fun getTorrentStat(hash: String) = null
+            override fun dropTorrent(hash: String) = true
+            override fun getCacheStat(hash: String) = null
+            override fun preloadTorrent(hash: String, fileIdx: Int, fileName: String) = true
+            override fun buildStreamUrl(hash: String, fileIdx: Int, fileName: String) = ""
+        }
+        val gw = RelayGatewayServer(
+            port = 0,
+            deviceNameProvider = { "BusyPhone" },
+            securityManager = sec,
+            engineBackend = backend,
+            statusProvider = object : StatusProvider {
+                override fun getStatusJson(activeStreams: Int, lanSpeedBps: Long): JSONObject {
+                    entered.countDown()
+                    blocker.await(5, TimeUnit.SECONDS)
+                    return JSONObject().put("ok", true)
+                }
+            },
+            diagnosticsProvider = object : DiagnosticsProvider {
+                override fun getDiagnosticsJson() = JSONObject()
+                override fun log(level: String, tag: String, message: String) {}
+            },
+            bindAddress = InetAddress.getByName("127.0.0.1"),
+            maxControlThreads = 1,
+            maxControlQueue = 1
+        )
+        gw.start()
+        try {
+            val base = "http://127.0.0.1:${gw.actualPort}"
+            val pin = sec.generatePin()
+            val tok = JSONObject(req(base, "POST", "/api/v1/pair/request", body = JSONObject().put("tvId", "tv-bp").put("tvName", "TV").put("pin", pin).toString()).third).getString("token")
+
+            val saw503 = AtomicBoolean(false)
+            val workers = (1..6).map {
+                Thread {
+                    try {
+                        val (code, hdrs, _) = req(base, "GET", "/api/v1/status", mapOf("X-Nuvio-Token" to tok))
+                        if (code == 503 && hdrs["Retry-After"] == "1") {
+                            saw503.set(true)
+                        }
+                    } catch (_: Exception) {}
+                }.apply { start() }
+            }
+            entered.await(2, TimeUnit.SECONDS)
+            Thread.sleep(300L)
+            blocker.countDown()
+            workers.forEach { it.join(5_000L) }
+            assertTrue("Expected at least one 503 Retry-After: 1 response under saturation", saw503.get())
+        } finally {
+            blocker.countDown()
+            gw.stop()
+        }
+    }
+}

@@ -220,6 +220,13 @@ function getCodecRank(codec) {
   return CODEC_QUALITY_RANK[codec] || 10;
 }
 
+function isCommentaryTrack(trackOrOption) {
+  const track = unwrapTrack(trackOrOption);
+  if (track.isCommentary === true) return true;
+  const label = `${track.name || ""} ${track.title || ""} ${track.label || ""} ${trackOrOption?.label || ""} ${trackOrOption?.secondary || ""}`;
+  return /(commentary|director|audio\s*desc|descriptive|\bvisually\s*impaired\b|\bcomments\b)/i.test(label);
+}
+
 export function selectBestCompatibleAudioTrack(tracks = [], preferredLanguage = "") {
   const list = Array.isArray(tracks) ? tracks : [];
   if (!list.length) {
@@ -240,6 +247,7 @@ export function selectBestCompatibleAudioTrack(tracks = [], preferredLanguage = 
         index,
         compatibility,
         langMatch,
+        commentary: isCommentaryTrack(item),
         rank: getCodecRank(compatibility.codec)
       };
     })
@@ -250,6 +258,9 @@ export function selectBestCompatibleAudioTrack(tracks = [], preferredLanguage = 
   }
 
   compatibleCandidates.sort((a, b) => {
+    if (a.commentary !== b.commentary) {
+      return a.commentary ? 1 : -1;
+    }
     if (a.langMatch !== b.langMatch) {
       return a.langMatch ? -1 : 1;
     }
@@ -269,6 +280,14 @@ export function selectBestCompatibleAudioTrack(tracks = [], preferredLanguage = 
 }
 
 function estimateStreamBitrateMbps(stream = {}) {
+  const reportedMbps = Number(
+    stream.estimatedBitrateMbps ||
+      stream.tizenP2p?.estimatedBitrateMbps ||
+      0
+  );
+  if (Number.isFinite(reportedMbps) && reportedMbps >= 0.5 && reportedMbps <= 250) {
+    return Math.round(reportedMbps * 10) / 10;
+  }
   const fileSizeBytes = Number(
     stream.fileSizeBytes ||
       stream.size ||
@@ -277,7 +296,13 @@ function estimateStreamBitrateMbps(stream = {}) {
       stream.behaviorHints?.videoSize ||
       0
   );
-  const durationSeconds = Number(stream.durationSeconds || stream.duration || stream.raw?.durationSeconds || 0);
+  const durationSeconds = Number(
+    stream.durationSeconds ||
+      stream.duration ||
+      stream.tizenP2p?.audioProbe?.durationSeconds ||
+      stream.raw?.durationSeconds ||
+      0
+  );
   if (fileSizeBytes > 0 && durationSeconds > 60) {
     return Math.round(((fileSizeBytes * 8) / (durationSeconds * 1000000)) * 10) / 10;
   }
@@ -332,7 +357,8 @@ export function evaluatePlaybackRisks({
   audioTracks = [],
   selectedAudioTrack = null,
   torrentStat = null,
-  lanSpeedMbps = null
+  lanSpeedMbps = null,
+  audioConversionAvailable = false
 } = {}) {
   const warnings = [];
   const tracks = Array.isArray(audioTracks) ? audioTracks : [];
@@ -344,22 +370,40 @@ export function evaluatePlaybackRisks({
     const compat = isTrackCompatibleWithTizenAvPlay(activeTrack);
     if (!compat.compatible) {
       const compatibleFallback = selectBestCompatibleAudioTrack(tracks);
-      warnings.push({
-        category: "CODEC_AUDIO_UNSUPPORTED",
-        severity: compatibleFallback ? "warning" : "critical",
-        title: `Unsupported audio codec (${compat.codec})`,
-        detail: compatibleFallback
-          ? `${compat.reason} A compatible fallback track is available.`
-          : `${compat.reason} No compatible audio track was detected in this stream.`
-      });
+      if (!compatibleFallback && audioConversionAvailable) {
+        warnings.push({
+          category: "CODEC_AUDIO_CONVERSION_AVAILABLE",
+          severity: "info",
+          title: `Audio conversion available (${compat.codec} → AC-3)`,
+          detail: `${compat.reason} Tizen on-device audio transcoding can convert audio while leaving video untouched.`
+        });
+      } else {
+        warnings.push({
+          category: "CODEC_AUDIO_UNSUPPORTED",
+          severity: compatibleFallback ? "warning" : "critical",
+          title: `Unsupported audio codec (${compat.codec})`,
+          detail: compatibleFallback
+            ? `${compat.reason} A compatible fallback track is available.`
+            : `${compat.reason} No compatible audio track was detected in this stream.`
+        });
+      }
     }
   } else if (tracks.length > 0 && tracks.every((entry) => !isTrackCompatibleWithTizenAvPlay(entry).compatible)) {
-    warnings.push({
-      category: "CODEC_AUDIO_UNSUPPORTED",
-      severity: "critical",
-      title: "No Tizen-compatible audio track",
-      detail: "All detected audio tracks use TrueHD/DTS codecs that are commonly silent on Samsung Tizen AVPlay."
-    });
+    if (audioConversionAvailable) {
+      warnings.push({
+        category: "CODEC_AUDIO_CONVERSION_AVAILABLE",
+        severity: "info",
+        title: "Audio conversion available for TrueHD/DTS",
+        detail: "All detected tracks use TrueHD/DTS; Tizen audio-only conversion to AC-3 can keep video untouched."
+      });
+    } else {
+      warnings.push({
+        category: "CODEC_AUDIO_UNSUPPORTED",
+        severity: "critical",
+        title: "No Tizen-compatible audio track",
+        detail: "All detected audio tracks use TrueHD/DTS codecs that are commonly silent on Samsung Tizen AVPlay."
+      });
+    }
   }
 
   // 2. Torrent swarm speed risk

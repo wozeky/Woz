@@ -4359,4 +4359,23 @@
     <string name="detail_rewatch_not_recorded">Simkl did not record this rewatch.</string>
     <string name="mdblist_ratings_credentials_subtitle">Use your MDBList account connected in Tracking, or enter a separate API key for ratings.</string>
     <string name="mdblist_ratings_connected_account">Using connected account</string>
+    <string name="settings_relay_engine_mode_title">Nuvio Relay Engine Mode</string>
+    <string name="settings_relay_engine_mode_subtitle">Choose whether torrent streams run on a paired Android phone, fallback to TV EngineFS, or stay internal</string>
+    <string name="settings_relay_fallback_title">Allow EngineFS Fallback</string>
+    <string name="settings_relay_fallback_subtitle">Fall back to the TV\'s local EngineFS service when no paired phone is reachable</string>
+    <string name="settings_relay_failover_title">Auto Failover to Backup Phone</string>
+    <string name="settings_relay_failover_subtitle">Switch seamlessly to another paired phone if the active relay disconnects mid-playback</string>
+    <string name="settings_relay_audio_auto_title">Auto-Select Compatible Audio</string>
+    <string name="settings_relay_audio_auto_subtitle">Prefer AC-3/E-AC-3/AAC tracks instead of silent TrueHD/DTS on Samsung Tizen AVPlay</string>
+    <string name="settings_relay_warnings_title">Codec &amp; Stall Risk Warnings</string>
+    <string name="settings_relay_warnings_subtitle">Show separate diagnostics for audio codec support, torrent swarm speed, and LAN throughput</string>
+    <string name="settings_relay_scan_pair_title">Scan LAN &amp; Pair Phone</string>
+    <string name="settings_relay_scan_pair_subtitle">Find Android phones running Nuvio Relay on your network and pair via 6-digit PIN or 1-tap approval</string>
+    <string name="settings_relay_speedtest_title">Phone ↔ TV LAN Speed Test</string>
+    <string name="settings_relay_quick_check_title">One-Tap Connection Test</string>
+    <string name="settings_relay_quick_check_subtitle">Verify TV subnet, paired phones, engine health, and LAN reachability</string>
+    <string name="settings_relay_quick_check_btn">Check</string>
+    <string name="settings_relay_diagnostics_title">View Relay Diagnostics</string>
+    <string name="settings_relay_diagnostics_subtitle">Inspect separated Torrent Swarm, LAN, Audio Codec, and AVPlay status (secrets redacted)</string>
+    <string name="settings_relay_view_btn">View</string>
 </resources>

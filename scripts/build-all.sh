@@ -86,14 +86,18 @@ else
   echo "Staged unsigned WGT: ${DIST_DIR}/NuvioTVSmart-NuvioRelay-unsigned.wgt"
 fi
 
-log "4/4 Running cross-stack E2E relay stream test (if present)"
+log "4/4 Running cross-stack E2E relay tests"
 E2E_SCRIPT="${ROOT_DIR}/scripts/test-e2e-relay-stream.mjs"
+REAL_E2E_SCRIPT="${ROOT_DIR}/scripts/test-real-gateway-e2e.mjs"
 if [[ "${SKIP_E2E}" == "1" ]]; then
-  echo "SKIP_E2E=1 set; skipping E2E test."
-elif [[ -f "${E2E_SCRIPT}" ]]; then
-  node "${E2E_SCRIPT}"
+  echo "SKIP_E2E=1 set; skipping E2E tests."
 else
-  echo "scripts/test-e2e-relay-stream.mjs not present; skipping E2E check."
+  if [[ -f "${E2E_SCRIPT}" ]]; then
+    node "${E2E_SCRIPT}"
+  fi
+  if [[ "${SKIP_ANDROID}" != "1" && -f "${REAL_E2E_SCRIPT}" ]]; then
+    node "${REAL_E2E_SCRIPT}"
+  fi
 fi
 
 log "Build Summary & SHA-256 Checksums"

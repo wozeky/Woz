@@ -30,7 +30,7 @@ class EngineProfileMapperTest {
         assertFalse(sets.getBoolean("DisableTCP"))
         assertTrue(sets.getBoolean("EnableLPD"))
         assertTrue(sets.getBoolean("ResponsiveMode"))
-        assertEquals(30, sets.getInt("TorrentDisconnectTimeout"))
+        assertEquals(45, sets.getInt("TorrentDisconnectTimeout"))
     }
 
     @Test
@@ -52,6 +52,7 @@ class EngineProfileMapperTest {
         assertEquals("/data/user/0/com.nuviorelay/files/torrserver/cache", sets.getString("TorrentsSavePath"))
         assertTrue(sets.getBoolean("DisableUpload"))
         assertEquals(512, sets.getInt("UploadRateLimit"))
+        assertEquals(45, sets.getInt("TorrentDisconnectTimeout"))
     }
 
     @Test
@@ -68,5 +69,24 @@ class EngineProfileMapperTest {
         assertEquals(50, sets.getInt("ReaderReadAHead"))
         assertEquals(95, sets.getInt("PreloadCache"))
         assertEquals(10, sets.getInt("ConnectionsLimit"))
+    }
+
+    @Test
+    fun autoProfileAndResolvedOverrideMapCorrectly() {
+        val cfg = RelayConfig(cacheProfile = CacheProfile.AUTO, deviceName = "GT20")
+        assertEquals(CacheProfile.AUTO, CacheProfile.fromName(null))
+        assertEquals(CacheProfile.AUTO, CacheProfile.fromName("unknown"))
+        assertEquals(CacheProfile.BALANCED, CacheProfile.fromName("BALANCED"))
+
+        val overrideSettings = com.nuviorelay.core.StreamHealthEngine.recommendAutoSettings(
+            availRamMb = 512L,
+            estimatedBitrateMbps = 60.0,
+            thermalStatus = "SEVERE",
+            baseConfig = cfg
+        )
+        val sets = EngineProfileMapper.toBtSetsJson(cfg, "/tmp", overrideSettings)
+        assertEquals(128L * 1024L * 1024L, sets.getLong("CacheSize"))
+        assertEquals(26, sets.getInt("ConnectionsLimit"))
+        assertEquals(45, sets.getInt("TorrentDisconnectTimeout"))
     }
 }

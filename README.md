@@ -17,23 +17,23 @@
 
 **Nuvio Relay**, Samsung Tizen TV üzerindeki `NuvioTVSmart` uygulamasının doğrudan P2P/torrent çalıştırma kısıtlarını aşmak için yerel ağdaki (Wi-Fi/LAN) bir Android telefonu (ör. Infinix GT 20 Pro / Android 16) güvenli ve yönetilebilir bir akış rölesi olarak kullanır.
 
-### Öne Çıkan Özellikler
-- **İzole ve Güvenli Mimari:** Gömülü `TorrServer MatriX.152` yalnızca `127.0.0.1:8090` (loopback) adresini dinler. LAN'a açık olan tek uç nokta, RFC1918 filtreli ve token doğrulamalı Kotlin proxy sunucusudur (`:8765`).
-- **Otomatik Keşif ve Aile Modu:** `lastIp` → `/24` alt ağ taraması → NSD/UDP beacon sırasıyla TV'nin telefondaki röleyi bulmasını sağlar; evdeki birden fazla telefon yedekli şekilde eşleştirilebilir.
-- **Eşleştirme ve Yetenek Token'ları:** 6 haneli PIN veya tek dokunuş onay ile 256-bit cihaz token'ı üretilir; medya oynatma yalnızca kısa ömürlü `/stream/{streamToken}/...` URL'leriyle yapılır.
-- **Android 16 Uyumlu:** `specialUse` Foreground Service, WakeLock/WiFiLock ve tüm `PT_LOAD` segmentlerinde **16 KB ELF hizalaması** doğrulanmış ARM64 native ikili.
-- **Ayrıştırılmış Teşhis:** Donma/takılma ve ses sorunlarını tek bir nedene bağlamak yerine **Torrent swarm**, **LAN Wi-Fi bant genişliği**, **ses/video kodek uyumluluğu** ve **Tizen AVPlay buffering/seek** boyutlarında ayrı ayrı ölçer.
-- **Redacted Loglama:** Token, PIN, magnet/infohash ve hassas başlıklar dışa aktarılan teşhis raporlarında maskelenir.
+### Öne Çıkan Özellikler (`v2.0.0`)
+- **İzole ve Güvenli Mimari:** Gömülü `TorrServer MatriX.152` yalnızca `127.0.0.1:8090` (loopback) adresini dinler. LAN'a açık olan tek uç nokta, RFC1918 filtreli, sınırlı çift thread pool (`503 Retry-After: 1`) ve token doğrulamalı Kotlin proxy sunucusudur (`:8765`).
+- **LAN Discovery 2.0:** Talep odaklı `UDP v2` (`NUVIO_DISCOVER_V2`, Tizen ES5 `plugin-http.cjs` köprüsü), gerçek CIDR alt ağ maskeli akıllı tarama, karşılıklı DHCP IP takası kurtarması, erken sonuç gösterimi ve hazır olmayan telefonların keşfi bloklamaması.
+- **Akıllı Çoklu Telefon (Aile Modu):** Sağlık, termal durum, pil, yük, öncelik ve yerel EWMA güvenilirlik profiliyle otomatik seçim, prepare-failure cascade, 2-probe hysteresis, warm standby ve `sessionId` bazlı çoklu TV oturum izolasyonu.
+- **Akıllı Tampon & `AUTO` Profil:** Dual-EWMA + MPC hız tahmini, kesintisiz okuyucu önü buffer pisti (`contiguousRunwaySec`), başlık engelleme (head-of-line) tespiti ve aktif oynatma sırasında kesintisiz ertelenen `SetSettings`.
+- **Otomatik Teşhis & Kendini Onarma:** Bulut/AI gerektirmeyen deterministik yerel kök-neden sınıflandırıcısı (Torrent / LAN / Termal / Cache HOL / Kodek / AVPlay), `RelaySelfHealer` devre kesicisi ve tek dokunuşla bağlantı testi.
+- **Android 16 & Güvenlik:** 16 KB ELF hizalamalı ARM64 ikili, API 33+ kilit hijyeni, diskte düz metin token tutmama, minimal `/ping`, IP başına pairing rate limit (`429`), passkey/`tr=` redaksiyonu ve Android 17 `ACCESS_LOCAL_NETWORK` hazırlığı.
 
 ---
 
 ## English Summary
 
-**Nuvio Relay** pairs an Android 16 companion app (`android/`) with a modular relay integration inside `NuvioTVSmart` (`tizen/js/core/relay/`).
+**Nuvio Relay v2.0.0** pairs an Android 16 companion app (`android/`, `versionCode 200`) with a modular relay integration inside `NuvioTVSmart` (`tizen/`, `2.0.0`).
 
-- **Local-only security boundary:** `TorrServer MatriX.152` binds strictly to `127.0.0.1:8090`. A Kotlin HTTP proxy on port `8765` enforces RFC1918 source filtering, Bearer device authentication, ephemeral stream capability tokens, and redacted logging.
-- **Discovery & Family Mode:** Supports automatic LAN discovery (`lastIp` → `/24` subnet scan → NSD/UDP beacon) and multi-phone pairing with failover attempts.
-- **Diagnostics:** Provides LAN RTT/throughput testing, Matroska EBML audio metadata probing, and root-cause-neutral metrics across swarm, Wi-Fi, codec, and AVPlay dimensions.
+- **Discovery 2.0 & Multi-Phone:** Demand-driven UDP v2 responder bridged through ES5/Node 4.4.3 `plugin-http.cjs`, CIDR-aware smart scan, mutual DHCP IP swap recovery, `RelayPerformanceStore` EWMA ranking, prepare-failure cascade, 2-probe failover hysteresis, and multi-TV `sessionId` isolation.
+- **Smart Buffering & Diagnostics:** `StreamHealthEngine` (dual-EWMA, MPC, contiguous ahead-of-reader runway, stall prediction, BOLA-inspired `AUTO` profile), deferred TorrServer `SetSettings` when `activeStreams > 0`, `RelaySelfHealer` circuit breaker, and EBML duration/front-Cues/HDR10/HLG/commentary-skip probing.
+- **Security & Backpressure:** Bounded control/stream pools (`503 Retry-After: 1`), no plaintext device tokens at rest, minimal unauth `/api/v1/ping` (`protocolVersion: 1`, `apiRevision: 2`), `5/min/IP` pair rate limit (`429`), body-aware timeouts, and tracker/passkey redaction.
 - **Honest WGT disclaimer:** CI and release builds emit `NuvioTVSmart-NuvioRelay-unsigned.wgt`. Samsung Tizen TVs require a DUID-bound Author/Distributor signature before installation.
 - **Real-device status:** Hardware-specific checks (Infinix GT 20 Pro XOS power management, Samsung One UI Tizen 10 AVPlay/TrueHD/DTS, TP-Link EX520v Wi-Fi throughput, physical TV DUID signing) are explicitly tracked in [docs/TEST_RESULTS.md](docs/TEST_RESULTS.md).
 

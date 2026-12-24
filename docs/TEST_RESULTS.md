@@ -1,104 +1,98 @@
-# Nuvio Relay — Test & Verification Results
+# Nuvio Relay — Test & Verification Results (`v2.0.0`)
 
-Last updated: 2026-12-23
-Environment: Ubuntu 24.04 x86_64 VM — JDK `21.0.13`, Gradle `8.11.1`, AGP `8.9.1`, Kotlin `2.1.0`, Node.js `v22.23.5`, Python `3.12`.
+Last updated: 2026-12-24
+Environment: Ubuntu 24.04 x86_64 VM — JDK `21`, Gradle `8.11.1`, AGP `8.9.1`, Kotlin `2.1.0`, Node.js `v22`, Python `3.12`.
 
-> **Honesty Rule:** Every count, duration, and checksum below comes directly from actual executed builds and tests in this environment. No hardware behavior is claimed as verified without running on the physical device.
-
----
-
-## 1. Gerçek Cihazda Doğrulanmamış Özellikler
-
-Aşağıdaki özellikler **fiziksel hedef donanımlarda henüz doğrulanmamıştır** ve emülatör/JVM/birim testleriyle garanti edilemez:
-
-- [ ] **Infinix GT 20 Pro (Android 16 / XOS) Arka Plan & Pil Davranışı:** Ekran kapalıyken `specialUse` Foreground Service, `WakeLock`/`WiFiLock` ve XOS pil/otomatik başlatma/Doze kısıtlamalarının uzun süreli 4K oynatma sırasında süreci öldürüp öldürmediği.
-- [ ] **Infinix GT 20 Pro Üzerinde Gerçek `libtorrserver.so` Çalıştırma:** ARM64 cihaz üzerinde `TorrServer MatriX.152` sürecinin başlatılması, DHT/tracker/peer keşfi, gerçek swarm indirme hızı ve sıcaklık davranışı.
-- [ ] **Samsung One UI Tizen 10 AVPlay Donanım Çözme & Ses Kodekleri:** Gerçek TV üzerinde 4K HEVC/HDR/REMUX akışlarında donanım çözme, HTTP `206 Partial Content` seek davranışı ve **TrueHD / DTS** ile **AC-3 / E-AC-3 / AAC** ses izi geçişleri.
-- [ ] **TP-Link EX520v Gerçek Wi-Fi / LAN Performansı:** Router üzerinden telefon ↔ TV gerçek 5 GHz TCP throughput (Mbps), RTT/jitter, multicast/NSD/UDP keşif paketlerinin geçişi ve AP isolation etkileri.
-- [ ] **Fiziksel Samsung TV'de WGT DUID İmzalama & Kurulum:** `NuvioTVSmart-NuvioRelay-unsigned.wgt` paketinin `Apps2Samsung` (Android APK) veya Tizen CLI ile TV DUID sertifikasıyla imzalanıp **One UI Tizen 10** üzerine başarıyla kurulup başlatılması.
-- [ ] **Gerçek 2 Telefonlu Aile Modu Failover Testi:** Aktif oynatma sırasında birincil telefon ağdan çıktığında ikincil telefondan kaldığı saniyeden devam etme gecikmesi ve kararlılığı.
+> **Honesty Rule:** Every count, duration, benchmark, and checksum below comes directly from actual executed builds and tests in this environment. Loopback VM timings are **not** physical Wi-Fi, router, phone, or TV measurements.
 
 ---
 
-## 2. Build & Automated Verification Summary
+## 1. Gerçek Cihazda Doğrulanmamış Özellikler (Physical Device Checklist)
 
-| Check | Command | Status | Exact Result / Notes |
+Aşağıdaki özellikler **fiziksel hedef donanımlarda henüz doğrulanmamıştır**:
+
+- [ ] **Infinix GT 20 Pro (Android 16 / XOS) Arka Plan, Pil & Termal Davranış:** Ekran kapalıyken `specialUse` Foreground Service, `WakeLock`/`WifiLock` (3 dk derin boşta bırakma dahil), `OnThermalStatusChangedListener` otomatik kısıtlaması ve XOS pil/otomatik başlatma kısıtlamalarının uzun süreli 4K oynatmadaki gerçek davranışı.
+- [ ] **Infinix GT 20 Pro Üzerinde Gerçek `libtorrserver.so` (`MatriX.152`) Çalıştırma:** ARM64 cihazda süreç başlatma, gerçek swarm indirme hızı, `CacheStat` `Pieces`/`Readers` haritasının gerçek torrentlerdeki doğruluğu, `POST /settings` erteleme ve donma watchdog'u.
+- [ ] **Samsung One UI Tizen 10 AVPlay & Ses Kodekleri:** Gerçek TV'de 4K HEVC/HDR10/HLG REMUX donanım çözme, HTTP `206` seek, `TrueHD`/`DTS` → `AC-3`/`E-AC-3`/`AAC` geçişi ve varsa Tizen ses dönüştürme yolu.
+- [ ] **Samsung Tizen `plugin-http.cjs` Node 4.4.3 Çalışma Zamanı:** Gerçek TV servisi içinde `/relay-network-info` ve `/relay-discover` (`NUVIO_DISCOVER_V2`) UDP yayınının işletim sistemi ve modem güvenlik duvarından geçmesi.
+- [ ] **TP-Link EX520v Gerçek Wi-Fi / LAN Performansı:** 5 GHz TCP throughput (Mbps), RTT/jitter, multicast/broadcast davranışı, AP isolation ve DHCP IP değişimi / karşılıklı takas.
+- [ ] **Fiziksel Samsung TV'de WGT DUID İmzalama & Kurulum:** `NuvioTVSmart-NuvioRelay-unsigned.wgt` paketinin TV DUID sertifikasıyla imzalanıp **One UI Tizen 10** üzerine kurulması.
+- [ ] **Gerçek 2 Telefon + 2 TV Aile Modu Testi:** Prepare-failure cascade, 2-probe hysteresis, warm standby, `sessionId` bazlı düşürme izolasyonu ve aktif oynatma ortasında failover.
+
+---
+
+## 2. Build & Automated Verification Summary (`v2.0.0`)
+
+| Check | Command | Status | Exact Result |
 | --- | --- | --- | --- |
-| Pinned `TorrServer MatriX.152` Fetch & SHA-256 | `android/scripts/fetch-torrserver.sh` | **PASS** | SHA-256: `168045641261c30cef6ce035ad0d14cda74b143f242f844a0733b04680401522` (61.8 MB) |
-| `libtorrserver.so` 16 KB ELF Check | `python3 android/scripts/verify-16kb-elf.py android/app/src/main/jniLibs/arm64-v8a/libtorrserver.so` | **PASS** | 3 `PT_LOAD` segments aligned to >= 16 KB (`0x4000`) |
-| Android JVM Unit Tests | `cd android && ./gradlew --no-daemon testDebugUnitTest` | **PASS** | **21/21 passed** (0 failed, 0 skipped) |
-| Android Debug & Release APK Build | `cd android && ./gradlew --no-daemon assembleDebug assembleRelease` | **PASS** | Debug `42,790,263` B (~41M), Release (debug-signed fallback) `34,591,087` B (~33M) — `BUILD SUCCESSFUL in 1m 11s` |
-| Built APK 16 KB ELF Verification | `python3 android/scripts/verify-16kb-elf.py <apk>` | **PASS** | Both APKs: `libtorrserver.so` (3 `PT_LOAD`) & `libandroidx.graphics.path.so` (3 `PT_LOAD`) aligned >= 16 KB |
-| Tizen ESLint | `cd tizen && npm run lint` | **PASS** | 0 errors, 0 warnings (`--max-warnings 0`) |
-| Tizen Relay Unit Tests | `cd tizen && node --test "js/core/relay/*.test.mjs"` | **PASS** | **23/23 passed** (0 failed) |
-| Tizen Full JS Unit Tests | `cd tizen && node --test "js/**/*.test.mjs"` | **PASS** | **1572/1572 passed** (0 failed, 0 skipped, ~63.1s) |
-| Tizen Script Tests | `cd tizen && node --test "scripts/test-*.{mjs,cjs}"` | **PASS** | Upstream `vega/src/lifecycle.test.mjs` excluded (missing separate `@noble/ciphers/aes.js` vega dep); all Tizen/script tests passed |
-| Tizen Unsigned WGT Packaging | `cd tizen && npm run package:tizen` | **PASS** | `tizen/NuvioTV001_1.8.1.wgt` → staged as `dist/NuvioTVSmart-NuvioRelay-unsigned.wgt` (`18,132,525` B, ~18M, unsigned) |
-| Cross-stack E2E Relay Stream Test | `node scripts/test-e2e-relay-stream.mjs` | **PASS** | **10/10 checks passed** (discovery, 401 guard, PIN/poll pair, Range `206`/seek SHA-256, TrueHD→E-AC-3 selection, separated risk warnings, speedtest, failover, redaction, drop invalidation) |
-| GitHub Actions — Android CI | Run [`51415886358`](https://github.com/wozeky/Woz/actions/runs/51415886358) | **PASS** | `4m 07s` — SDK 36, TorrServer SHA-256 + 16 KB ELF, unit tests, debug/release APK, APK 16 KB ELF, artifact upload |
-| GitHub Actions — Tizen CI | Run [`51415710235`](https://github.com/wozeky/Woz/actions/runs/51415710235) | **PASS** | `3m 37s` — ESLint, build, Tizen/Relay unit tests, unsigned WGT packaging, artifact upload |
+| Pinned `TorrServer MatriX.152` Fetch & SHA-256 | `bash android/scripts/fetch-torrserver.sh` | **PASS** | SHA-256: `168045641261c30cef6ce035ad0d14cda74b143f242f844a0733b04680401522` |
+| `libtorrserver.so` & APK 16 KB ELF Check | `python3 android/scripts/verify-16kb-elf.py <apks>` | **PASS** | Both APKs: `libtorrserver.so` & `libandroidx.graphics.path.so` — 3 `PT_LOAD` segments aligned >= 16 KB |
+| Android JVM Unit Tests | `cd android && ./gradlew --no-daemon testDebugUnitTest` | **PASS** | **39/39 passed** (0 fail, 0 err, 0 skip) |
+| Android Debug & Release APKs | `cd android && ./gradlew --no-daemon assembleDebug assembleRelease` | **PASS** | Debug `42,905,527` B (~41 MB), Release (debug-signed fallback) `34,675,615` B (~33 MB) |
+| Tizen ESLint | `cd tizen && npm run lint` | **PASS** | `0` errors, `0` warnings (`--max-warnings 0`) |
+| Tizen Relay + `plugin-http` Unit Tests | `node --test "js/core/relay/*.test.mjs" scripts/test-relay-plugin-http.mjs` | **PASS** | **44/44 passed** (`42` relay + `2` plugin-http ES5/UDP v2) |
+| Tizen Full Test Suite | `node --test "js/**/*.test.mjs" "scripts/test-*.{mjs,cjs}"` | **PASS** | **2450/2450 passed** (0 fail, 0 cancelled, 0 skipped, `118.56s`) |
+| Tizen Unsigned WGT Packaging | `cd tizen && npm run package:tizen` | **PASS** | `tizen/NuvioTV001_2.0.0.wgt` → `dist/NuvioTVSmart-NuvioRelay-unsigned.wgt` (`18,187,147` B, ~17.3 MiB, unsigned) |
+| Mock Cross-Stack E2E | `node scripts/test-e2e-relay-stream.mjs` | **PASS** | **10/10 checks** (`1157 Mbps` loopback, `E-AC-3` selected, redaction verified) |
+| **Real Kotlin Gateway ↔ Tizen JS E2E** | `node scripts/test-real-gateway-e2e.mjs` | **PASS** | Full real `RelayGatewayServer` + `DiscoveryBroadcaster` UDP v2 + fault injection + 2-TV isolation + `429` rate limit + failover |
+| XML Localization Parity | Python ElementTree check | **PASS** | Android `131/131` (0 dupes, 0 missing); Tizen `relay` keys `19/19` (0 dupes, 0 missing) |
 
 ---
 
-## 3. Detailed Sections
+## 3. Detailed Test Breakdown
 
-### 3.1 Android JVM Unit Tests
-- **Command:** `cd android && ./gradlew --no-daemon testDebugUnitTest`
-- **Total tests:** `21` passed / `0` failed / `0` skipped
-- **Suites:**
-  - `AudioCompatAnalyzerTest`: `4/4` passed
-  - `EngineProfileMapperTest`: `3/3` passed
-  - `RelayGatewayServerTest`: `5/5` passed (real `ServerSocket` test against mock HTTP Range server: ping, 401 unauthorized, PIN pair → prepare → Range `206` → `HEAD` → drop token invalidation + log redaction, single-use pending pair approval, speedtest)
-  - `SecurityManagerTest`: `9/9` passed
+### 3.1 Android JVM Unit Tests (`39/39`)
+- `AudioCompatAnalyzerTest`: `5/5`
+- `DiscoveryBroadcasterTest`: `1/1`
+- `EngineProfileMapperTest`: `4/4`
+- `RelayGatewayServerTest`: `6/6`
+- `SecurityManagerTest`: `13/13`
+- `SessionIsolationAndBackpressureTest`: `2/2`
+- `StreamHealthEngineTest`: `6/6`
+- `TorrServerClientSelectionTest`: `2/2`
 
-### 3.2 16 KB ELF Page-Size Verification (Android 16)
-- **Script:** `android/scripts/verify-16kb-elf.py`
-- **Raw `libtorrserver.so`:** `PASS` — 3 `PT_LOAD` segments aligned to >= 16 KB (`0x4000`).
-- **Debug APK (`NuvioRelay-arm64-debug.apk`):**
-  - `PASS` `lib/arm64-v8a/libandroidx.graphics.path.so`: 3 `PT_LOAD` segments aligned to >= 16 KB
-  - `PASS` `lib/arm64-v8a/libtorrserver.so`: 3 `PT_LOAD` segments aligned to >= 16 KB
-- **Release APK (`NuvioRelay-arm64-release-debugsigned.apk`):**
-  - `PASS` `lib/arm64-v8a/libandroidx.graphics.path.so`: 3 `PT_LOAD` segments aligned to >= 16 KB
-  - `PASS` `lib/arm64-v8a/libtorrserver.so`: 3 `PT_LOAD` segments aligned to >= 16 KB
+> **Bug caught & fixed during v2.0.0 testing:** `RelayGatewayServer.handleClient()` closed the socket in its `finally` block even after handing ownership off to `streamExecutor`, causing `SocketException: Unexpected end of file from server`. Fixed with explicit `socketHandedOff` ownership tracking.
 
-### 3.3 Tizen Lint, Tests & Unsigned WGT Packaging
-- **Node.js version:** `v22.23.5`
-- **`npm run lint`:** PASS (0 errors, 0 warnings)
-- **`js/core/relay/*.test.mjs`:** 23/23 PASS
-- **`js/**/*.test.mjs`:** 1572/1572 PASS (0 fail, 0 skipped, ~63.1s)
-- **Packaged WGT filename:** `dist/NuvioTVSmart-NuvioRelay-unsigned.wgt` (**unsigned**)
-- **WGT size / SHA-256:** `18,132,525` bytes (~18 MB) / `24cc7f938866c0ba0166935de35ecdf3e44bbe1e05cc1a08265cc38c22a69275`
-- **Note on upstream Vega test:** `npm test` in upstream `NuvioTVSmart` includes `vega/src/lifecycle.test.mjs`, which fails due to missing separate `vega/` dependency `@noble/ciphers/aes.js`. CI workflows (`tizen-ci.yml`, `release.yml`) and `scripts/build-all.sh` run `npm run build` followed by `node --test "js/**/*.test.mjs" "scripts/test-*.{mjs,cjs}"`, covering all Tizen and Relay code.
+### 3.2 Real Kotlin Gateway ↔ Tizen JS E2E Benchmarks (VM Loopback Only)
+Executed via `node scripts/test-real-gateway-e2e.mjs` against two real `RelayGatewayServer` instances, two `DiscoveryBroadcaster` UDP v2 responders, and a synthetic HDR10 MKV HTTP Range upstream:
 
-### 3.4 Cross-Stack E2E & Open-Licensed Media Test
-- **Script:** `scripts/test-e2e-relay-stream.mjs`
-- **Media fixture:** `CC0-1.0 synthetic open-licensed Matroska/binary test fixture` (`2,097,152` bytes, valid EBML Matroska header)
-- **Result:** **PASS (10/10 checks)**
-  - `GET /api/v1/ping` discovery beacon (zero token leakage)
-  - Unauthorized request rejection (`401`)
-  - 6-digit PIN pairing + approval polling pairing
-  - `POST /api/v1/torrents/prepare` → ephemeral `streamToken`
-  - `HEAD` (`200`, `Accept-Ranges: bytes`) + `Range: bytes=0-65535` (`206`) + mid-file seek `Range: bytes=1048576-1114111` (`206`) with SHA-256 integrity match
-  - Matroska audio codec probe (`TrueHD Atmos` → auto-select `E-AC-3`) + separated `CODEC_AUDIO_UNSUPPORTED` / `TORRENT_SWARM_SLOW` warnings (no false `LAN_BOTTLENECK`)
-  - Phone ↔ TV LAN speed test (`986.9 Mbps` loopback → `REMUX_4K_READY`)
-  - Family Mode mid-playback failover (`Kayra Infinix GT 20 Pro` → `Abi Telefon`, `resumeSeconds = 1423`)
-  - Diagnostics report strict secret redaction (TXT + JSON)
-  - `POST /api/v1/torrents/drop` invalidating stream token (`403`)
+| Metric (Loopback VM — **NOT** real Wi-Fi/TV) | Measured Value |
+| --- | --- |
+| UDP v2 discovery (`plugin-http` → `DiscoveryBroadcaster`) | `473 ms` |
+| HTTP `/api/v1/ping` RTT | `41 ms` |
+| HTTP `206` 2 MB Range transfer + SHA-256 verification | `50 ms` |
+| LAN speedtest (8 MB loopback) | `1636.8 Mbps` |
+| Failover switch (Phone A stopped → Phone B ready) | `22 ms` |
 
-### 3.5 Artifact Checksums (`dist/SHA256SUMS.txt`)
+Also verified end-to-end:
+- Pairing rate limit triggers HTTP `429` on the 6th distinct TV request within 1 minute.
+- Real EBML `AudioCompatAnalyzer` probe detects `HDR10`, `hasFrontCues: true`, 1 subtitle track, and recommends `E-AC-3` (index `1`) over `TrueHD` (0) and commentary `AAC` (2).
+- Two-TV session isolation: dropping TV 1 keeps `engineDropped: false` (`remainingSessions: 1`) and TV 2 continues streaming `206`; dropping the last session yields `engineDropped: true` (`remainingSessions: 0`).
+- Thermal/unready Phone A is bypassed in favor of Phone B both in Discovery 2.0 and prepare-failure cascade.
+
+### 3.3 Earlier v1.0.0 vs v2.0.0 Automated Comparison (Measured Only)
+
+| Metric / Coverage | `v1.0.0` (from previous `TEST_RESULTS.md`) | `v2.0.0` (measured this session) |
+| --- | --- | --- |
+| Android JVM unit tests | `21/21` | **`39/39`** |
+| Tizen relay unit tests | `23/23` | **`44/44`** (`42` relay + `2` plugin-http) |
+| Tizen full JS suite | `1572/1572` (`js/**/*.test.mjs`) | **`2450/2450`** (`js/**/*.test.mjs` + `scripts/test-*.{mjs,cjs}`) |
+| Mock E2E (`test-e2e-relay-stream.mjs`) | `986.9 Mbps` loopback (`10/10`) | `1157 Mbps` loopback (`10/10`) *(loopback jitter varies by VM load)* |
+| Real Kotlin ↔ Tizen E2E | *(not present in v1.0.0)* | **PASS** (`1636.8 Mbps` loopback, `473 ms` UDP v2, `22 ms` failover) |
+
+### 3.4 Artifact Checksums (`dist/SHA256SUMS.txt`)
 ```text
-2530e54747bd99425e97178ce0983edfa41ef29ed80cd4ff3b9394c5043cee27  NuvioRelay-arm64-debug.apk
-9985c8bae53719b7fbcc4c2a2af6243f0341b8ef1d13129e49a304ee6b7209d6  NuvioRelay-arm64-release-debugsigned.apk
-24cc7f938866c0ba0166935de35ecdf3e44bbe1e05cc1a08265cc38c22a69275  NuvioTVSmart-NuvioRelay-unsigned.wgt
+9ef0467c485354039c3f3baada5d231b39cccbde2ff027836e6121fed1659027  app-debug.apk
+3d4f0be455b8fae5ee00781ae089d82ba8f07da1fd554bea2c085d532cbcae77  app-release.apk
+a1be84c10721753af976addbc039299b9e0276c570a7a4b2e64dafefe512c59b  NuvioTVSmart-NuvioRelay-unsigned.wgt
 ```
 
 ---
 
 ## 4. Known Limitations
 
-1. **Unsigned WGT Output:** CI and `./scripts/build-all.sh` produce `NuvioTVSmart-NuvioRelay-unsigned.wgt`. Samsung Tizen TVs require a DUID-bound Author/Distributor signature before installation (`docs/KURULUM_REHBERI.md`).
-2. **No On-the-Fly Audio Transcoding:** Incompatible lossless tracks (e.g., Dolby TrueHD / DTS on certain Tizen TV models) are **not** transcoded in this version; the client relies on Matroska EBML probing to select compatible tracks (AC-3 / E-AC-3 / AAC) when present in the container.
-3. **Android Release Signing Secrets:** Repository signing secrets are not set, so the release APK uses debug signing fallback (for sideloading/testing).
-4. **No Automated Self-Updater:** In-app update checking/installation is deferred to a future release.
-5. **Swarm Bandwidth Ceiling:** Local relay tuning cannot overcome a 0-seed or bandwidth-starved external torrent swarm; use the 4-dimension diagnostic guide in `docs/RESEARCH.md` to isolate swarm vs LAN vs codec vs AVPlay issues.
-6. **Physical Hardware Testing Pending:** See Section 1 above for exact items not yet verified on real hardware.
+1. **Unsigned WGT Output:** `NuvioTVSmart-NuvioRelay-unsigned.wgt` must be signed with a Samsung Author/Distributor certificate tied to the TV's DUID before installation (`docs/KURULUM_REHBERI.md`).
+2. **Android Release Signing:** Repository keystore secrets are not configured in this VM; `app-release.apk` uses debug signing fallback.
+3. **No On-Device Video Transcoding:** Only compatible track selection (and surfacing Tizen's own audio conversion capability when available) is performed.
+4. **Upstream `vega/` Test Excluded:** As in upstream `NuvioTVSmart`, `vega/src/lifecycle.test.mjs` is separate from Tizen/Relay suites and CI workflows.
+5. **Physical Hardware Pending:** See Section 1 above for real-device checks.

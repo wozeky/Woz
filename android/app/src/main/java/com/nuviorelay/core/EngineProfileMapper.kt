@@ -18,9 +18,10 @@ object EngineProfileMapper {
 
     fun toBtSetsJson(
         config: RelayConfig,
-        torrentsSavePath: String
+        torrentsSavePath: String,
+        resolvedSettings: ResolvedEngineSettings = config.resolve()
     ): JSONObject {
-        val resolved = config.resolve()
+        val resolved = resolvedSettings
         return JSONObject().apply {
             put("CacheSize", resolved.cacheBytes)
             put("ReaderReadAHead", resolved.readAheadPct)
@@ -31,7 +32,7 @@ object EngineProfileMapper {
             put("ForceEncrypt", false)
             put("RetrackersMode", 1)
             put("DefaultTrackers", DEFAULT_TRACKERS.joinToString("\n"))
-            put("TorrentDisconnectTimeout", 30)
+            put("TorrentDisconnectTimeout", 45)
             put("EnableDebug", false)
             put("EnableDLNA", false)
             put("FriendlyName", config.deviceName)
@@ -56,11 +57,12 @@ object EngineProfileMapper {
 
     fun toSettingsRequestBody(
         config: RelayConfig,
-        torrentsSavePath: String
+        torrentsSavePath: String,
+        resolvedSettings: ResolvedEngineSettings = config.resolve()
     ): JSONObject {
         return JSONObject().apply {
             put("action", "set")
-            put("sets", toBtSetsJson(config, torrentsSavePath))
+            put("sets", toBtSetsJson(config, torrentsSavePath, resolvedSettings))
         }
     }
 }

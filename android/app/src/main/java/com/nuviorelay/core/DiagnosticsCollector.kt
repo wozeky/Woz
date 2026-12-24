@@ -42,6 +42,18 @@ data class LiveMetrics(
     val idleRemainingSec: Long = -1L,
     val temperatureC: Float = 0f,
     val thermalStatus: String = "OK",
+    val thermalHeadroom: Float = -1f,
+    val batteryPct: Int = -1,
+    val isCharging: Boolean = false,
+    val batteryOptimizationExempt: Boolean = true,
+    val contiguousAheadBytes: Long = 0L,
+    val runwaySec: Double = 0.0,
+    val predictedStallSec: Double = -1.0,
+    val upstreamWaitAvgMs: Double = 0.0,
+    val downstreamWaitAvgMs: Double = 0.0,
+    val rootCause: String = "HEALTHY",
+    val rootCauseConfidence: Int = 90,
+    val rootCauseDetail: String = "",
     val appRamUsedMb: Long = 0L,
     val sysRamAvailMb: Long = 0L,
     val sysRamTotalMb: Long = 0L,
@@ -106,29 +118,57 @@ class DiagnosticsCollector(
 
     private fun refreshDeviceStatsLocked(current: LiveMetrics): LiveMetrics {
         val ctx = context ?: return current
-        val tempC = readBatteryTempC(ctx)
+        val battery = readBatteryInfo(ctx)
         val thermal = readThermalStatus(ctx)
+        val headroom = readThermalHeadroom(ctx)
+        val exempt = LocalNetworkPermissionHelper.isIgnoringBatteryOptimizations(ctx)
         val runtime = Runtime.getRuntime()
         val appUsedMb = (runtime.totalMemory() - runtime.freeMemory()) / (1024L * 1024L)
         val memInfo = ActivityManager.MemoryInfo()
         val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         am?.getMemoryInfo(memInfo)
         return current.copy(
-            temperatureC = tempC,
+            temperatureC = battery.tempC,
+            batteryPct = battery.pct,
+            isCharging = battery.charging,
             thermalStatus = thermal,
+            thermalHeadroom = headroom,
+            batteryOptimizationExempt = exempt,
             appRamUsedMb = appUsedMb,
             sysRamAvailMb = memInfo.availMem / (1024L * 1024L),
             sysRamTotalMb = memInfo.totalMem / (1024L * 1024L)
         )
     }
 
-    private fun readBatteryTempC(ctx: Context): Float {
+    private data class BatterySnapshot(val tempC: Float, val pct: Int, val charging: Boolean)
+
+    private fun readBatteryInfo(ctx: Context): BatterySnapshot {
         return try {
             val intent = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
             val tenths = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0
-            tenths / 10f
+            val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+            val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+            val pct = if (level >= 0 && scale > 0) ((level * 100f) / scale).toInt().coerceIn(0, 100) else -1
+            val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+            val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                status == BatteryManager.BATTERY_STATUS_FULL
+            BatterySnapshot(tenths / 10f, pct, charging)
         } catch (_: Exception) {
-            0f
+            BatterySnapshot(0f, -1, false)
+        }
+    }
+
+    private fun readThermalHeadroom(ctx: Context): Float {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                val value = pm?.getThermalHeadroom(30) ?: Float.NaN
+                if (value.isFinite() && value >= 0f) value else -1f
+            } else {
+                -1f
+            }
+        } catch (_: Exception) {
+            -1f
         }
     }
 
@@ -190,6 +230,8 @@ class DiagnosticsCollector(
                 put("removeCacheOnDrop", config.removeCacheOnDrop)
                 put("idleShutdownMinutes", config.idleShutdownMinutes)
                 put("blockOnMobileData", config.blockOnMobileData)
+                put("thermalAutoThrottle", config.thermalAutoThrottle)
+                put("enableMdnsDiscovery", config.enableMdnsDiscovery)
                 put("gatewayPort", config.gatewayPort)
                 put("enginePort", config.enginePort)
             })
@@ -206,10 +248,21 @@ class DiagnosticsCollector(
                 put("cacheUsedBytes", m.cacheUsedBytes)
                 put("cacheCapacityBytes", m.cacheCapacityBytes)
                 put("cacheFillPct", m.cacheFillPct)
+                put("contiguousAheadBytes", m.contiguousAheadBytes)
+                put("runwaySec", m.runwaySec)
+                put("predictedStallSec", m.predictedStallSec)
+                put("upstreamWaitAvgMs", m.upstreamWaitAvgMs)
+                put("downstreamWaitAvgMs", m.downstreamWaitAvgMs)
+                put("rootCause", m.rootCause)
+                put("rootCauseConfidence", m.rootCauseConfidence)
                 put("activeStreams", m.activeStreams)
                 put("lanSpeedBps", m.lanSpeedBps)
                 put("temperatureC", m.temperatureC.toDouble())
                 put("thermalStatus", m.thermalStatus)
+                put("thermalHeadroom", m.thermalHeadroom.toDouble())
+                put("batteryPct", m.batteryPct)
+                put("isCharging", m.isCharging)
+                put("batteryOptimizationExempt", m.batteryOptimizationExempt)
                 put("appRamUsedMb", m.appRamUsedMb)
                 put("sysRamAvailMb", m.sysRamAvailMb)
                 put("sysRamTotalMb", m.sysRamTotalMb)
@@ -234,12 +287,15 @@ class DiagnosticsCollector(
         sb.appendLine("Device: $deviceName ($deviceId)")
         sb.appendLine("Model: ${Build.MANUFACTURER} ${Build.MODEL} (SDK ${Build.VERSION.SDK_INT})")
         sb.appendLine("Profile: ${config.cacheProfile.name} (${config.resolve().cacheMb} MB, readAhead ${config.resolve().readAheadPct}%, preload ${config.resolve().preloadPct}%, conn ${config.resolve().connectionsLimit})")
-        sb.appendLine("Disk Cache: ${config.useDiskCache}, RemoveOnDrop: ${config.removeCacheOnDrop}, MobileGuard: ${config.blockOnMobileData}")
+        sb.appendLine("Disk Cache: ${config.useDiskCache}, RemoveOnDrop: ${config.removeCacheOnDrop}, MobileGuard: ${config.blockOnMobileData}, ThermalAuto: ${config.thermalAutoThrottle}")
+        sb.appendLine("Battery Exempt: ${m.batteryOptimizationExempt}, Battery: ${m.batteryPct}% (charging=${m.isCharging})")
         sb.appendLine("Engine Ready: ${m.engineReady}, Restarts: ${m.engineRestarts}, Uptime: ${m.uptimeSec}s")
         sb.appendLine("Speed: DL ${m.downloadBps} B/s, UL ${m.uploadBps} B/s, LAN ${m.lanSpeedBps} B/s")
         sb.appendLine("Swarm: Seeds ${m.connectedSeeders}, Active Peers ${m.activePeers}, Total Peers ${m.totalPeers}")
-        sb.appendLine("Cache: ${m.cacheUsedBytes}/${m.cacheCapacityBytes} bytes (${String.format(Locale.US, "%.1f", m.cacheFillPct)}%)")
-        sb.appendLine("Thermal: ${m.temperatureC} C (${m.thermalStatus})")
+        sb.appendLine("Cache: ${m.cacheUsedBytes}/${m.cacheCapacityBytes} bytes (${String.format(Locale.US, "%.1f", m.cacheFillPct)}%), Ahead: ${m.contiguousAheadBytes} B, Runway: ${String.format(Locale.US, "%.1f", m.runwaySec)}s, StallETA: ${String.format(Locale.US, "%.1f", m.predictedStallSec)}s")
+        sb.appendLine("Proxy Wait: upstream ${String.format(Locale.US, "%.1f", m.upstreamWaitAvgMs)}ms, downstream ${String.format(Locale.US, "%.1f", m.downstreamWaitAvgMs)}ms")
+        sb.appendLine("Diagnosis: ${m.rootCause} (${m.rootCauseConfidence}%) ${m.rootCauseDetail}")
+        sb.appendLine("Thermal: ${m.temperatureC} C (${m.thermalStatus}, headroom=${if (m.thermalHeadroom >= 0f) String.format(Locale.US, "%.2f", m.thermalHeadroom) else "n/a"})")
         sb.appendLine("RAM: App ${m.appRamUsedMb} MB, Sys Avail ${m.sysRamAvailMb}/${m.sysRamTotalMb} MB")
         sb.appendLine("")
         sb.appendLine("--- Logs (${entriesSnapshot.size}) ---")

@@ -68,9 +68,75 @@ fun DiagnosticsScreen(
             style = MaterialTheme.typography.headlineMedium
         )
 
+        // Root-cause summary card
+        val causeColor = when (metrics.rootCause) {
+            "HEALTHY" -> RelayColors.Success
+            "ENGINE_UNRESPONSIVE", "PHONE_THERMAL_THROTTLE" -> RelayColors.Error
+            else -> RelayColors.Warning
+        }
+        val causeBg = when (metrics.rootCause) {
+            "HEALTHY" -> RelayColors.SuccessContainer
+            "ENGINE_UNRESPONSIVE", "PHONE_THERMAL_THROTTLE" -> RelayColors.ErrorContainer
+            else -> RelayColors.WarningContainer
+        }
+        RelayCard(borderColor = causeColor.copy(alpha = 0.45f)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(stringResource(R.string.section_root_cause), style = MaterialTheme.typography.titleMedium)
+                StatusBadge(
+                    text = "${metrics.rootCauseConfidence}%",
+                    color = causeColor,
+                    backgroundColor = causeBg
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = metrics.rootCause.replace('_', ' '),
+                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
+                color = causeColor
+            )
+            if (metrics.rootCauseDetail.isNotBlank()) {
+                Spacer(Modifier.height(2.dp))
+                Text(text = metrics.rootCauseDetail, style = MaterialTheme.typography.bodySmall)
+            }
+            if (metrics.activeStreams > 0) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = stringResource(
+                        R.string.label_runway_summary,
+                        String.format(Locale.US, "%.1f", metrics.runwaySec),
+                        String.format(Locale.US, "%.0f", metrics.upstreamWaitAvgMs),
+                        String.format(Locale.US, "%.0f", metrics.downstreamWaitAvgMs)
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = RelayColors.TextSecondary
+                )
+            }
+        }
+
         // Infinix / XOS Android 16 Battery Guide
         RelayCard(borderColor = RelayColors.CyanPrimary.copy(alpha = 0.35f)) {
-            Text(stringResource(R.string.section_battery_guide), style = MaterialTheme.typography.titleMedium)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    stringResource(R.string.section_battery_guide),
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.weight(1f)
+                )
+                StatusBadge(
+                    text = if (metrics.batteryOptimizationExempt) {
+                        stringResource(R.string.label_battery_exempt_ok)
+                    } else {
+                        stringResource(R.string.label_battery_exempt_missing)
+                    },
+                    color = if (metrics.batteryOptimizationExempt) RelayColors.Success else RelayColors.Warning,
+                    backgroundColor = if (metrics.batteryOptimizationExempt) RelayColors.SuccessContainer else RelayColors.WarningContainer
+                )
+            }
             Spacer(Modifier.height(8.dp))
             Text(stringResource(R.string.battery_step_1), style = MaterialTheme.typography.bodySmall)
             Spacer(Modifier.height(4.dp))
@@ -79,6 +145,19 @@ fun DiagnosticsScreen(
             Text(stringResource(R.string.battery_step_3), style = MaterialTheme.typography.bodySmall)
             Spacer(Modifier.height(4.dp))
             Text(stringResource(R.string.battery_step_4), style = MaterialTheme.typography.bodySmall)
+            val lnStatus = com.nuviorelay.core.LocalNetworkPermissionHelper.getStatus(context)
+            if (lnStatus != com.nuviorelay.core.LocalNetworkPermissionHelper.LocalNetworkStatus.NOT_REQUIRED_PRE_37) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = stringResource(R.string.label_local_network_status, lnStatus.name),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (lnStatus == com.nuviorelay.core.LocalNetworkPermissionHelper.LocalNetworkStatus.GRANTED) {
+                        RelayColors.Success
+                    } else {
+                        RelayColors.Warning
+                    }
+                )
+            }
             Spacer(Modifier.height(12.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 OutlinedButton(

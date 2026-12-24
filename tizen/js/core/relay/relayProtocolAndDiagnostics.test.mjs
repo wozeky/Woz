@@ -187,3 +187,58 @@ test("pingPhone invokes globalThis.fetch with globalThis receiver (no Illegal in
     globalThis.fetch = originalFetch;
   }
 });
+
+test("fetchWithTimeout aborts hung response.json() body reads and chunkTimeoutMs aborts stalled speedtest", async () => {
+  await assert.rejects(
+    () =>
+      pingPhone("192.168.1.77", 8765, {
+        timeoutMs: 120,
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          json: () => new Promise(() => {}) // never resolves
+        })
+      }),
+    /timed out/i
+  );
+
+  await assert.rejects(
+    () =>
+      runLanSpeedTest(
+        { lastIp: "192.168.1.77", port: 8765, token: "test-token-12345" },
+        {
+          bytes: 1024 * 1024,
+          timeoutMs: 3000,
+          chunkTimeoutMs: 500,
+          fetchImpl: async (url) => {
+            if (url.includes("/speedtest/ping")) return { ok: true, status: 200 };
+            return {
+              ok: true,
+              status: 200,
+              body: {
+                getReader: () => ({
+                  read: () => new Promise(() => {}),
+                  cancel: async () => {}
+                })
+              }
+            };
+          }
+        }
+      ),
+    /timed out/i
+  );
+
+  // Short (<4 char) dummy secret must not corrupt error prose, while real tokens/PINs are masked.
+  assert.equal(redactRelaySecret("LAN speed test timed out", "t"), "LAN speed test timed out");
+  assert.equal(redactRelaySecret("Token test-token-12345 rejected", "test-token-12345"), "Token [REDACTED] rejected");
+  assert.equal(redactRelaySecret("PIN 482913 expired", "482913"), "PIN [REDACTED] expired");
+});
+
+test("redactRelaySecret masks tracker passkeys, announce hashes, and magnet tr=", () => {
+  const raw = "https://pt.example/announce/0123456789abcdef0123456789abcdef?passkey=PK99&key=K88&tr=udp://tracker.foo:1337";
+  const redacted = redactRelaySecret(raw);
+  assert.equal(redacted.includes("0123456789abcdef0123456789abcdef"), false);
+  assert.equal(redacted.includes("PK99"), false);
+  assert.equal(redacted.includes("K88"), false);
+  assert.equal(redacted.includes("tracker.foo"), false);
+});

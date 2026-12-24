@@ -1,6 +1,7 @@
 import { buildDiagnosticReport, formatDiagnosticText } from "./relayDiagnostics.js";
-import { discoverAllLanPhones, findReadyPairedPhone, getLastDiscovery } from "./relayDiscovery.js";
+import { diagnoseLanDiscovery, discoverAllLanPhones, findReadyPairedPhone, getLastDiscovery } from "./relayDiscovery.js";
 import { RelayPlaybackCoordinator } from "./relayPlaybackCoordinator.js";
+import { RelaySelfHealer } from "./relaySelfHealer.js";
 import {
   DEFAULT_RELAY_PORT,
   pingPhone,
@@ -115,6 +116,16 @@ export function renderNuvioRelaySettingsMarkup(model, { t, escapeHtml }) {
         disabled: phones.length === 0
       })}
       ${this.renderActionRow({
+        focusKey: "playback:relayQuickCheck",
+        title: t("settings_relay_quick_check_title", {}, "One-Tap Connection Test"),
+        subtitle: t(
+          "settings_relay_quick_check_subtitle",
+          {},
+          "Verify TV subnet, paired phones, engine health, and LAN reachability"
+        ),
+        value: t("settings_relay_quick_check_btn", {}, "Check")
+      })}
+      ${this.renderActionRow({
         focusKey: "playback:relayDiagnostics",
         title: t("settings_relay_diagnostics_title", {}, "View Relay Diagnostics"),
         subtitle: t(
@@ -122,7 +133,7 @@ export function renderNuvioRelaySettingsMarkup(model, { t, escapeHtml }) {
           {},
           "Inspect separated Torrent Swarm, LAN, Audio Codec, and AVPlay status (secrets redacted)"
         ),
-        value: "View"
+        value: t("settings_relay_view_btn", {}, "View")
       })}
     </div>
   `;
@@ -523,8 +534,26 @@ export function registerNuvioRelaySettingsActions(context) {
     });
 
     let lastProgressUpdateAt = 0;
+    const foundNames = [];
     void discoverAllLanPhones({
       signal: scanAbortController?.signal || null,
+      onDeviceFound: (device) => {
+        if (cancelled || !isMounted()) return;
+        const label = `${device.name || device.deviceId} (${device.ip})`;
+        if (!foundNames.includes(label)) {
+          foundNames.push(label);
+        }
+        if (settingsScreen.optionDialog && settingsScreen.optionDialog.title === "Scanning LAN…") {
+          const messageText = `Found: ${foundNames.slice(0, 3).join(", ")} · Continuing scan…`;
+          settingsScreen.optionDialog.message = messageText;
+          const messageEl = settingsScreen.container?.querySelector?.(
+            "[data-option-dialog-role='message'], .settings-option-dialog-message"
+          );
+          if (messageEl) {
+            messageEl.textContent = messageText;
+          }
+        }
+      },
       onProgress: ({ scanned, total, foundCount, subnetPrefix }) => {
         if (cancelled || !isMounted()) {
           return;
@@ -535,7 +564,8 @@ export function registerNuvioRelaySettingsActions(context) {
         }
         lastProgressUpdateAt = now;
         if (settingsScreen.optionDialog && settingsScreen.optionDialog.title === "Scanning LAN…") {
-          const messageText = `Subnet ${subnetPrefix}.x · ${scanned}/${total} checked · ${foundCount} found`;
+          const foundHint = foundNames.length ? ` · ${foundNames[0]}` : "";
+          const messageText = `Subnet ${subnetPrefix}.x · ${scanned}/${total} checked · ${foundCount} found${foundHint}`;
           settingsScreen.optionDialog.message = messageText;
           const messageEl = settingsScreen.container?.querySelector?.(
             "[data-option-dialog-role='message'], .settings-option-dialog-message"
@@ -740,16 +770,68 @@ export function registerNuvioRelaySettingsActions(context) {
       });
   });
 
+  settingsScreen.actionMap.set("playback:relayQuickCheck", () => {
+    settingsScreen.openOptionDialog({
+      title: "Connection Test",
+      message: "Checking TV network, paired phones, UDP discovery, and engine health…",
+      options: [{ id: "close", label: "Close" }],
+      selectedId: "close",
+      returnFocusKey: "playback:relayQuickCheck",
+      onSelect: () => true
+    });
+    void diagnoseLanDiscovery({ store: RelaySettingsStore })
+      .then((diag) => {
+        if (!isMounted()) return;
+        const lines = [
+          `Result: ${diag.reason}`,
+          `TV IP: ${diag.tvIp || "unknown"} (/${diag.prefixLength || 24})`,
+          `Gateway: ${diag.gateway || "unknown"}`,
+          `Paired online: ${diag.onlineCount ?? 0} (${diag.readyCount ?? 0} engine ready)`,
+          `Sources: UDP ${diag.udpFound ?? 0} · L1 ${diag.layer1Matched ?? 0} · L2 scanned ${diag.layer2Scanned ?? 0}`,
+          `Elapsed: ${diag.elapsedMs ?? 0} ms`
+        ];
+        settingsScreen.openOptionDialog({
+          title: diag.reason === "OK" ? "Connection Test: OK" : "Connection Test: Check Needed",
+          message: lines.join("\n"),
+          options: [{ id: "ok", label: "Close" }],
+          selectedId: "ok",
+          returnFocusKey: "playback:relayQuickCheck",
+          onSelect: () => true
+        });
+      })
+      .catch((error) => {
+        if (!isMounted()) return;
+        settingsScreen.openOptionDialog({
+          title: "Connection Test Failed",
+          message: error?.message || "Could not run connection test.",
+          options: [{ id: "ok", label: "Close" }],
+          selectedId: "ok",
+          returnFocusKey: "playback:relayQuickCheck",
+          onSelect: () => true
+        });
+      });
+  });
+
   settingsScreen.actionMap.set("playback:relayDiagnostics", () => {
     const storedRisks =
       typeof RelayPlaybackCoordinator.getLastPlaybackRisks === "function"
         ? RelayPlaybackCoordinator.getLastPlaybackRisks()
         : [];
+    const lastTorrentStat =
+      typeof RelayPlaybackCoordinator.getLastTorrentStat === "function"
+        ? RelayPlaybackCoordinator.getLastTorrentStat()
+        : null;
+    const lastDiagnosis =
+      typeof RelaySelfHealer.getLastDiagnosis === "function"
+        ? RelaySelfHealer.getLastDiagnosis()
+        : null;
     const report = buildDiagnosticReport({
       activeSession: RelayPlaybackCoordinator.getActiveSession(),
       lastDiscovery: getLastDiscovery(),
       lastPhoneStatus: RelayPlaybackCoordinator.getLastPhoneStatus(),
+      lastTorrentStat,
       lastLanTest: RelayPlaybackCoordinator.getLastLanSpeedResult(),
+      lastDiagnosis: lastDiagnosis?.cause && lastDiagnosis.cause !== "HEALTHY" ? lastDiagnosis : null,
       risks: storedRisks.length ? storedRisks : settingsScreen.relayRiskWarnings || [],
       store: RelaySettingsStore
     });

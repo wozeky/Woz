@@ -79,11 +79,19 @@ jobs:
             echo "::notice::Android signing secrets not configured. assembleRelease will fall back to debug signing (or unsigned if configured in Gradle)."
           fi
 
+      - name: Set up Node.js 22 for cross-stack E2E
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
       - name: Run unit tests and assemble debug/release APKs
         working-directory: android
         run: |
           chmod +x gradlew
           ./gradlew --no-daemon testDebugUnitTest assembleDebug assembleRelease
+
+      - name: Run real Kotlin Gateway <-> Tizen JS E2E suite
+        run: node scripts/test-real-gateway-e2e.mjs
 
       - name: Verify 16 KB ELF alignment on built APKs
         run: |

@@ -70,7 +70,10 @@ fun DashboardScreen(
     val context = LocalContext.current
     val isRunning = serviceState == RelayServiceState.RUNNING
     val isStarting = serviceState == RelayServiceState.STARTING
-    val isMobileBlocked = config.blockOnMobileData && networkState.isCellular && !networkState.isWifiOrEthernet
+    val isMobileBlocked = config.blockOnMobileData && (
+        (networkState.isDefaultCellular && !networkState.isDefaultWifiOrEthernet) ||
+            (networkState.isCellular && !networkState.isWifiOrEthernet)
+        )
     var deviceNameDraft by remember(config.deviceName) { mutableStateOf(config.deviceName) }
 
     val (statusLabel, statusColor, statusBg) = when (serviceState) {
@@ -129,6 +132,25 @@ fun DashboardScreen(
                     TextButton(onClick = onRequestNotificationPermission) {
                         Text(stringResource(R.string.btn_grant_permission), color = RelayColors.Warning)
                     }
+                }
+            }
+        }
+
+        if (!metrics.batteryOptimizationExempt) {
+            RelayCard(
+                containerColor = RelayColors.WarningContainer,
+                borderColor = RelayColors.Warning.copy(alpha = 0.5f)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(Icons.Rounded.Warning, contentDescription = null, tint = RelayColors.Warning)
+                    Text(
+                        text = stringResource(R.string.label_battery_restricted_banner),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = RelayColors.TextPrimary
+                    )
                 }
             }
         }
@@ -303,6 +325,32 @@ fun DashboardScreen(
                 color = RelayColors.CyanPrimary,
                 trackColor = RelayColors.SurfaceVariant
             )
+            if (metrics.activeStreams > 0) {
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = stringResource(
+                            R.string.label_buffer_runway,
+                            String.format(Locale.US, "%.1f", metrics.runwaySec)
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = RelayColors.TextSecondary
+                    )
+                    Text(
+                        text = if (metrics.predictedStallSec in 0.0..20.0) {
+                            stringResource(R.string.label_stall_eta, String.format(Locale.US, "%.0f", metrics.predictedStallSec))
+                        } else {
+                            metrics.rootCause.replace('_', ' ')
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (metrics.rootCause == "HEALTHY") RelayColors.Success else RelayColors.Warning
+                    )
+                }
+            }
         }
 
         Row(

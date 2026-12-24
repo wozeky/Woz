@@ -175,4 +175,68 @@ class SecurityManagerTest {
         assertTrue(redacted.contains("/stream/[REDACTED]/deadbeef/1/movie.mkv"))
         assertNotEquals(raw, redacted)
     }
+
+    @Test
+    fun pairedDevicesDoNotPersistPlaintextTokenAtRest() {
+        val storage = InMemorySecretStorage()
+        val mgr = SecurityManager(storage)
+        val pin = mgr.generatePin()
+        val res = mgr.verifyPinAndPair(pin, "tv-secure", "OLED") as PinVerificationResult.Success
+        val token = res.device.token
+        val rawStored = storage.getString("relay_paired_devices").orEmpty()
+        assertFalse(rawStored.contains(token))
+        assertTrue(rawStored.contains(res.device.tokenHash))
+
+        val reloaded = SecurityManager(storage)
+        assertNotNull(reloaded.validateAuthToken(token))
+    }
+
+    @Test
+    fun streamTokensSupportSessionScopedInvalidation() {
+        val mgr = SecurityManager(InMemorySecretStorage())
+        val t1 = mgr.streamTokens.mint("hash1234", 1, "tv-1", sessionId = "s1")
+        val t2 = mgr.streamTokens.mint("hash1234", 1, "tv-2", sessionId = "s2")
+
+        assertTrue(mgr.streamTokens.hasActiveTokensForHash("hash1234", excludingTvId = "tv-1"))
+        val removed1 = mgr.streamTokens.invalidateBySession("tv-1", "hash1234", "s1")
+        assertEquals(1, removed1)
+        assertNull(mgr.streamTokens.validateAndTouch(t1.token, "hash1234", 1))
+        assertNotNull(mgr.streamTokens.validateAndTouch(t2.token, "hash1234", 1))
+        assertTrue(mgr.streamTokens.hasActiveTokensForHash("hash1234"))
+
+        val removed2 = mgr.streamTokens.invalidateBySession("tv-2", "hash1234", "s2")
+        assertEquals(1, removed2)
+        assertFalse(mgr.streamTokens.hasActiveTokensForHash("hash1234"))
+    }
+
+    @Test
+    fun createPendingPairRequestRateLimitsPerIp() {
+        var now = 10_000L
+        val mgr = SecurityManager(InMemorySecretStorage(), clockMs = { now })
+        repeat(5) { idx ->
+            mgr.createPendingPairRequest("tv-rl-$idx", "TV $idx", "192.168.1.99")
+        }
+        var threw = false
+        try {
+            mgr.createPendingPairRequest("tv-rl-6", "TV 6", "192.168.1.99")
+        } catch (_: com.nuviorelay.core.PairRateLimitException) {
+            threw = true
+        }
+        assertTrue(threw)
+
+        now += 61_000L
+        val afterWindow = mgr.createPendingPairRequest("tv-rl-after", "TV After", "192.168.1.99")
+        assertNotNull(afterWindow.requestId)
+    }
+
+    @Test
+    fun redactSecretsMasksTrackerPasskeysAndMagnets() {
+        val raw = "https://private.tracker/announce/0123456789abcdef0123456789abcdef?passkey=myPassKey99&key=k123&tr=udp%3A%2F%2Ftracker.example.org%3A1337"
+        val redacted = SecurityManager.redactSecrets(raw)
+        assertFalse(redacted.contains("0123456789abcdef0123456789abcdef"))
+        assertFalse(redacted.contains("myPassKey99"))
+        assertFalse(redacted.contains("k123"))
+        assertFalse(redacted.contains("tracker.example.org"))
+        assertTrue(redacted.contains("[REDACTED]"))
+    }
 }

@@ -30,8 +30,8 @@ android {
         applicationId = "com.nuviorelay"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 200
+        versionName = "2.0.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -129,4 +129,12 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
     testImplementation("org.json:json:20240303")
+}
+
+tasks.register("printTestRuntimeClasspath") {
+    dependsOn("compileDebugUnitTestKotlin", "processDebugUnitTestJavaRes", "bundleDebugClassesToRuntimeJar")
+    doLast {
+        val testTask = tasks.named<org.gradle.api.tasks.testing.Test>("testDebugUnitTest").get()
+        println("CLASSPATH=" + testTask.classpath.asPath)
+    }
 }

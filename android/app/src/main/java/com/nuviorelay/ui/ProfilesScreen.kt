@@ -57,6 +57,7 @@ fun ProfilesScreen(
     var uploadLimitText by remember(config.uploadLimitKbps) { mutableStateOf(config.uploadLimitKbps.toString()) }
 
     val profiles = listOf(
+        Triple(CacheProfile.AUTO, stringResource(R.string.profile_auto), stringResource(R.string.profile_auto_desc)),
         Triple(CacheProfile.ECO, stringResource(R.string.profile_eco), stringResource(R.string.profile_eco_desc)),
         Triple(CacheProfile.BALANCED, stringResource(R.string.profile_balanced), stringResource(R.string.profile_balanced_desc)),
         Triple(CacheProfile.REMUX_4K, stringResource(R.string.profile_remux_4k), stringResource(R.string.profile_remux_4k_desc)),
@@ -102,7 +103,13 @@ fun ProfilesScreen(
                             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                             color = if (selected) RelayColors.CyanPrimary else RelayColors.TextPrimary
                         )
-                        if (profile != CacheProfile.CUSTOM) {
+                        if (profile == CacheProfile.AUTO) {
+                            Text(
+                                text = stringResource(R.string.profile_auto_badge),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (selected) RelayColors.CyanPrimary else RelayColors.TextSecondary
+                            )
+                        } else if (profile != CacheProfile.CUSTOM) {
                             Text(
                                 text = "${profile.cacheMb} MB",
                                 style = MaterialTheme.typography.labelMedium,
@@ -167,6 +174,13 @@ fun ProfilesScreen(
         // Advanced toggles
         RelayCard {
             ToggleRow(
+                title = stringResource(R.string.label_thermal_auto_throttle),
+                subtitle = stringResource(R.string.label_thermal_auto_throttle_desc),
+                checked = draft.thermalAutoThrottle,
+                onCheckedChange = { draft = draft.copy(thermalAutoThrottle = it) }
+            )
+            Spacer(Modifier.height(10.dp))
+            ToggleRow(
                 title = stringResource(R.string.label_disk_cache),
                 subtitle = stringResource(R.string.label_disk_cache_desc),
                 checked = draft.useDiskCache,
@@ -185,6 +199,13 @@ fun ProfilesScreen(
                 subtitle = stringResource(R.string.label_mobile_guard_desc),
                 checked = draft.blockOnMobileData,
                 onCheckedChange = { draft = draft.copy(blockOnMobileData = it) }
+            )
+            Spacer(Modifier.height(10.dp))
+            ToggleRow(
+                title = stringResource(R.string.label_enable_mdns),
+                subtitle = stringResource(R.string.label_enable_mdns_desc),
+                checked = draft.enableMdnsDiscovery,
+                onCheckedChange = { draft = draft.copy(enableMdnsDiscovery = it) }
             )
             Spacer(Modifier.height(10.dp))
             ToggleRow(

@@ -58,8 +58,14 @@
     <string name="label_thermal_critical">Critical</string>
     <string name="label_notification_permission">Notification permission is recommended so Android keeps the relay visible.</string>
     <string name="btn_grant_permission">Grant</string>
+    <string name="label_battery_restricted_banner">Battery optimization is restricting Nuvio Relay. Set it to Unrestricted in Diagnostics.</string>
+    <string name="label_buffer_runway">Buffer runway: %1$ss</string>
+    <string name="label_stall_eta">Stall risk ~%1$ss</string>
 
     <!-- Profiles -->
+    <string name="profile_auto">AUTO (Recommended)</string>
+    <string name="profile_auto_badge">SMART</string>
+    <string name="profile_auto_desc">Adapts cache &amp; connections to RAM, bitrate &amp; phone heat</string>
     <string name="profile_eco">ECO</string>
     <string name="profile_eco_desc">96 MB RAM · Low heat &amp; battery · 1080p</string>
     <string name="profile_balanced">BALANCED</string>
@@ -72,11 +78,15 @@
     <string name="label_read_ahead">Read-Ahead (%1$d%%)</string>
     <string name="label_preload">Preload (%1$d%%)</string>
     <string name="label_connections">Connections Limit (%1$d)</string>
+    <string name="label_thermal_auto_throttle">Thermal Auto-Protection</string>
+    <string name="label_thermal_auto_throttle_desc">Reduces peer connections if the phone overheats.</string>
     <string name="label_disk_cache">Use Disk Cache (Optional)</string>
     <string name="label_disk_cache_desc">Keep disabled to protect flash storage and maximize speed.</string>
     <string name="label_remove_on_drop">Clear Cache on Drop</string>
     <string name="label_mobile_guard">Block on Mobile Data</string>
     <string name="label_mobile_guard_desc">Automatically stops relay if Wi-Fi disconnects.</string>
+    <string name="label_enable_mdns">Enable mDNS/NSD Broadcast</string>
+    <string name="label_enable_mdns_desc">Optional for other tools; Samsung TV uses UDP v2 &amp; smart LAN scan.</string>
     <string name="label_enable_upload">Enable Seeding / Upload</string>
     <string name="label_upload_limit">Upload Limit (KB/s, 0 = unlimited)</string>
     <string name="label_idle_timeout">Idle Auto-Shutdown</string>
@@ -108,9 +118,14 @@
     <string name="label_device_id">Phone ID: %1$s</string>
 
     <!-- Diagnostics -->
+    <string name="section_root_cause">Live Health Diagnosis</string>
+    <string name="label_runway_summary">Runway %1$ss · Upstream %2$sms · Downstream %3$sms</string>
     <string name="section_battery_guide">Android 16 &amp; Infinix / XOS Background Guide</string>
+    <string name="label_battery_exempt_ok">Unrestricted</string>
+    <string name="label_battery_exempt_missing">Restricted</string>
+    <string name="label_local_network_status">Android 17 Local Network: %1$s</string>
     <string name="battery_step_1">1. Set Battery Optimization to "Unrestricted" for Nuvio Relay.</string>
-    <string name="battery_step_2">2. XOS / HiOS: Phone Master → Power Marathon → disable auto-freeze for Nuvio Relay.</string>
+    <string name="battery_step_2">2. XOS / Phone Master: Battery Lab → Screen off sleep / Power Marathon → disable auto-freeze for Nuvio Relay.</string>
     <string name="battery_step_3">3. Enable Auto-Start / Background Running in App Management.</string>
     <string name="battery_step_4">4. Keep the app pinned (locked) in Recents during 4K movies.</string>
     <string name="btn_ignore_battery">Battery Optimization</string>

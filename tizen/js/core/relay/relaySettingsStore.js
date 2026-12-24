@@ -11,8 +11,38 @@ const DEFAULT_SETTINGS = Object.freeze({
   autoFailoverEnabled: true,
   tvId: "",
   tvName: "Samsung Tizen TV",
-  lastSubnetPrefix: ""
+  lastSubnetPrefix: "",
+  lastSubnetMask: "",
+  lastGateway: ""
 });
+
+function detectDefaultTvName(runtime = globalThis) {
+  try {
+    const raw = runtime?.webapis?.network?.getTVName?.();
+    const cleaned = String(raw || "").trim();
+    if (cleaned) {
+      return cleaned.slice(0, 64);
+    }
+  } catch (_) {}
+  return DEFAULT_SETTINGS.tvName;
+}
+
+function normalizeIpHistory(rawHistory, currentIp = "") {
+  const seen = new Set();
+  const out = [];
+  const pushIp = (candidate) => {
+    const ip = String(candidate || "").trim();
+    if (!ip || seen.has(ip)) return;
+    if (!/^(?:\d{1,3}\.){3}\d{1,3}$/.test(ip)) return;
+    seen.add(ip);
+    out.push(ip);
+  };
+  if (currentIp) pushIp(currentIp);
+  if (Array.isArray(rawHistory)) {
+    rawHistory.forEach(pushIp);
+  }
+  return out.slice(0, 5);
+}
 
 function generateUuid() {
   if (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") {
@@ -117,10 +147,12 @@ function normalizePairedPhone(phone = {}, fallbackPriority = 0) {
   if (!deviceId) {
     return null;
   }
+  const lastIp = String(phone.lastIp || phone.ip || "").trim();
   return {
     deviceId,
     name: String(phone.name || "Android Phone").trim() || "Android Phone",
-    lastIp: String(phone.lastIp || phone.ip || "").trim(),
+    lastIp,
+    ipHistory: normalizeIpHistory(phone.ipHistory, lastIp),
     port: normalizePort(phone.port),
     token: String(phone.token || "").trim(),
     priority: normalizePriority(phone.priority, fallbackPriority),
@@ -141,6 +173,7 @@ function normalizeSettings(raw = {}, existingTvId = "") {
     }
   });
   const tvId = String(source.tvId || existingTvId || "").trim() || generateUuid();
+  const tvNameCandidate = String(source.tvName || "").trim();
   return {
     engineMode: normalizeEngineMode(source.engineMode),
     pairedPhones: phones,
@@ -149,13 +182,15 @@ function normalizeSettings(raw = {}, existingTvId = "") {
     codecWarningsEnabled: source.codecWarningsEnabled !== false,
     autoFailoverEnabled: source.autoFailoverEnabled !== false,
     tvId,
-    tvName: String(source.tvName || DEFAULT_SETTINGS.tvName).trim() || DEFAULT_SETTINGS.tvName,
-    lastSubnetPrefix: normalizeSubnetPrefix(source.lastSubnetPrefix)
+    tvName: tvNameCandidate || detectDefaultTvName(),
+    lastSubnetPrefix: normalizeSubnetPrefix(source.lastSubnetPrefix),
+    lastSubnetMask: String(source.lastSubnetMask || "").trim(),
+    lastGateway: String(source.lastGateway || "").trim()
   };
 }
 
 function clonePhone(phone) {
-  return { ...phone };
+  return { ...phone, ipHistory: Array.isArray(phone.ipHistory) ? phone.ipHistory.slice() : [] };
 }
 
 function cloneSettings(settings) {
@@ -332,6 +367,7 @@ export function createRelaySettingsStore({ storage = null, storageKey = STORAGE_
           ? {
               ...entry,
               lastIp: cleanIp,
+              ipHistory: normalizeIpHistory(entry.ipHistory, cleanIp),
               port: port != null ? normalizePort(port) : entry.port,
               lastSeenAt: Date.now()
             }
@@ -361,10 +397,13 @@ export function createRelaySettingsStore({ storage = null, storageKey = STORAGE_
         tvId: current.tvId,
         tvName: current.tvName,
         lastSubnetPrefix: current.lastSubnetPrefix,
+        lastSubnetMask: current.lastSubnetMask,
+        lastGateway: current.lastGateway,
         pairedPhones: current.pairedPhones.map((phone) => ({
           deviceId: phone.deviceId,
           name: phone.name,
           lastIp: phone.lastIp,
+          ipHistory: Array.isArray(phone.ipHistory) ? phone.ipHistory.slice() : [],
           port: phone.port,
           hasToken: Boolean(phone.token),
           priority: phone.priority,

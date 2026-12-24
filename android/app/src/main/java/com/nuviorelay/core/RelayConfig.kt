@@ -8,6 +8,7 @@ enum class CacheProfile(
     val preloadPct: Int,
     val connectionsLimit: Int
 ) {
+    AUTO(cacheMb = 192, readAheadPct = 92, preloadPct = 12, connectionsLimit = 40),
     ECO(cacheMb = 96, readAheadPct = 90, preloadPct = 15, connectionsLimit = 25),
     BALANCED(cacheMb = 192, readAheadPct = 95, preloadPct = 12, connectionsLimit = 40),
     REMUX_4K(cacheMb = 384, readAheadPct = 95, preloadPct = 8, connectionsLimit = 60),
@@ -15,8 +16,8 @@ enum class CacheProfile(
 
     companion object {
         fun fromName(name: String?): CacheProfile {
-            if (name.isNullOrBlank()) return BALANCED
-            return entries.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: BALANCED
+            if (name.isNullOrBlank()) return AUTO
+            return entries.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: AUTO
         }
     }
 }
@@ -34,7 +35,7 @@ data class ResolvedEngineSettings(
 )
 
 data class RelayConfig(
-    val cacheProfile: CacheProfile = CacheProfile.BALANCED,
+    val cacheProfile: CacheProfile = CacheProfile.AUTO,
     val customCacheMb: Int = 192,
     val customReadAheadPct: Int = 95,
     val customPreloadPct: Int = 12,
@@ -43,6 +44,8 @@ data class RelayConfig(
     val removeCacheOnDrop: Boolean = true,
     val idleShutdownMinutes: Int = 30,
     val blockOnMobileData: Boolean = true,
+    val thermalAutoThrottle: Boolean = true,
+    val enableMdnsDiscovery: Boolean = false,
     val deviceName: String = defaultDeviceName(),
     val languageOverride: String = "system",
     val enableUpload: Boolean = true,

@@ -50,6 +50,9 @@ jobs:
           npm run build
           node --test "js/**/*.test.mjs" "scripts/test-*.{mjs,cjs}"
 
+      - name: Run cross-stack relay stream E2E test
+        run: node scripts/test-e2e-relay-stream.mjs
+
       - name: Package unsigned Tizen WGT
         working-directory: tizen
         run: npm run package:tizen

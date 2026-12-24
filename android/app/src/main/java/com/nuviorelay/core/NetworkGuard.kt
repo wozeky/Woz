@@ -6,6 +6,9 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.wifi.WifiInfo
+import android.net.wifi.WifiManager
+import android.os.Build
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -16,18 +19,36 @@ data class NetworkState(
     val isWifiOrEthernet: Boolean = false,
     val isCellular: Boolean = false,
     val isConnected: Boolean = false,
+    val isDefaultWifiOrEthernet: Boolean = false,
+    val isDefaultCellular: Boolean = false,
+    val isDefaultMetered: Boolean = false,
+    val isVpnActive: Boolean = false,
     val lanIpv4: String? = null,
+    val lanPrefixLength: Int = 24,
+    val lanBroadcastIpv4: String? = null,
+    val wifiLinkSpeedMbps: Int = -1,
+    val wifiFrequencyMhz: Int = -1,
     val allLanIpv4s: List<String> = emptyList()
 )
 
 class NetworkGuard(context: Context) {
+    private val appContext = context.applicationContext
     private val connectivityManager =
-        context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+    private val wifiManager: WifiManager? = try {
+        appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+    } catch (_: Exception) {
+        null
+    }
 
     private val _state = MutableStateFlow(readCurrentState())
     val state: StateFlow<NetworkState> = _state.asStateFlow()
 
     private var registered = false
+    private var defaultRegistered = false
+
+    @Volatile
+    private var defaultNetworkCaps: NetworkCapabilities? = null
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) { refresh() }
@@ -36,27 +57,74 @@ class NetworkGuard(context: Context) {
         override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) { refresh() }
     }
 
+    private val defaultCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            defaultNetworkCaps = safeGetCaps(network)
+            refresh()
+        }
+        override fun onLost(network: Network) {
+            defaultNetworkCaps = null
+            refresh()
+        }
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            defaultNetworkCaps = caps
+            refresh()
+        }
+        override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) {
+            refresh()
+        }
+    }
+
     fun startMonitoring() {
-        if (registered) return
-        try {
-            val request = NetworkRequest.Builder()
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .build()
-            connectivityManager.registerNetworkCallback(request, callback)
-            registered = true
-        } catch (_: Exception) {
-            // Fallback to polling
+        if (!defaultRegistered) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    connectivityManager.registerDefaultNetworkCallback(defaultCallback)
+                    defaultRegistered = true
+                }
+            } catch (_: Exception) {
+                // Fallback to polling via activeNetwork
+            }
+        }
+        if (!registered) {
+            try {
+                val request = NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+                    .build()
+                connectivityManager.registerNetworkCallback(request, callback)
+                registered = true
+            } catch (_: Exception) {
+                try {
+                    val fallbackReq = NetworkRequest.Builder()
+                        .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                        .build()
+                    connectivityManager.registerNetworkCallback(fallbackReq, callback)
+                    registered = true
+                } catch (_: Exception) {
+                    // Fallback to polling
+                }
+            }
         }
         refresh()
     }
 
     fun stopMonitoring() {
-        if (!registered) return
-        try {
-            connectivityManager.unregisterNetworkCallback(callback)
-        } catch (_: Exception) {
+        if (registered) {
+            try {
+                connectivityManager.unregisterNetworkCallback(callback)
+            } catch (_: Exception) {
+            }
+            registered = false
         }
-        registered = false
+        if (defaultRegistered) {
+            try {
+                connectivityManager.unregisterNetworkCallback(defaultCallback)
+            } catch (_: Exception) {
+            }
+            defaultRegistered = false
+        }
+        defaultNetworkCaps = null
     }
 
     fun refresh(): NetworkState {
@@ -65,8 +133,24 @@ class NetworkGuard(context: Context) {
         return current
     }
 
+    private fun safeGetCaps(network: Network?): NetworkCapabilities? {
+        if (network == null) return null
+        return try {
+            connectivityManager.getNetworkCapabilities(network)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private data class CandidateIpv4(
+        val ip: String,
+        val prefixLength: Int,
+        val ifacePriority: Int
+    )
+
     private fun readCurrentState(): NetworkState {
         val allNetworks = try {
+            @Suppress("DEPRECATION")
             connectivityManager.allNetworks
         } catch (_: Exception) {
             emptyArray()
@@ -76,26 +160,44 @@ class NetworkGuard(context: Context) {
         } catch (_: Exception) {
             null
         }
+        val activeCaps = defaultNetworkCaps ?: safeGetCaps(activeNetwork)
+        val isDefaultWifiOrEth = activeCaps != null && (
+            activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+            )
+        val isDefaultCellular = activeCaps != null && activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+        val isDefaultMetered = activeCaps != null && !activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+        val isVpnActiveFromDefault = activeCaps != null && activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+
         val networksToInspect = LinkedHashSet<Network>()
         if (activeNetwork != null) networksToInspect.add(activeNetwork)
         networksToInspect.addAll(allNetworks)
 
-        var isWifiOrEth = false
-        var isCell = false
-        var isConnected = false
-        val preferredWifiIps = mutableListOf<String>()
+        var isWifiOrEth = isDefaultWifiOrEth
+        var isCell = isDefaultCellular
+        var isConnected = activeCaps != null
+        var isVpnActive = isVpnActiveFromDefault
+        var wifiLinkSpeedMbps = -1
+        var wifiFrequencyMhz = -1
+        val preferredWifiIps = mutableListOf<CandidateIpv4>()
 
         for (network in networksToInspect) {
-            val caps = try {
-                connectivityManager.getNetworkCapabilities(network)
-            } catch (_: Exception) {
-                null
-            } ?: continue
+            val caps = safeGetCaps(network) ?: continue
             isConnected = true
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                isVpnActive = true
+            }
             val networkIsWifiOrEth = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
             if (networkIsWifiOrEth) {
                 isWifiOrEth = true
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val info = caps.transportInfo as? WifiInfo
+                    if (info != null) {
+                        if (info.linkSpeed > 0) wifiLinkSpeedMbps = info.linkSpeed
+                        if (info.frequency > 0) wifiFrequencyMhz = info.frequency
+                    }
+                }
                 val lp = try {
                     connectivityManager.getLinkProperties(network)
                 } catch (_: Exception) {
@@ -103,6 +205,7 @@ class NetworkGuard(context: Context) {
                 }
                 val ifaceName = lp?.interfaceName?.lowercase().orEmpty()
                 if (!isExcludedInterface(ifaceName)) {
+                    val prio = interfacePriority(ifaceName)
                     lp?.linkAddresses?.forEach { la ->
                         val addr = la.address
                         if (addr is Inet4Address &&
@@ -112,7 +215,13 @@ class NetworkGuard(context: Context) {
                         ) {
                             val ip = addr.hostAddress
                             if (ip != null && SecurityManager.isPrivateLanIpv4(ip) && !ip.startsWith("127.")) {
-                                preferredWifiIps.add(ip)
+                                preferredWifiIps.add(
+                                    CandidateIpv4(
+                                        ip = ip,
+                                        prefixLength = la.prefixLength.coerceIn(8, 30),
+                                        ifacePriority = prio
+                                    )
+                                )
                             }
                         }
                     }
@@ -123,14 +232,44 @@ class NetworkGuard(context: Context) {
             }
         }
 
-        val fallbackIps = enumeratePrivateLanIpv4s()
-        val combinedIps = (preferredWifiIps + fallbackIps).distinct()
+        if (wifiLinkSpeedMbps <= 0 || wifiFrequencyMhz <= 0) {
+            try {
+                @Suppress("DEPRECATION")
+                val info = wifiManager?.connectionInfo
+                if (info != null) {
+                    if (wifiLinkSpeedMbps <= 0 && info.linkSpeed > 0) wifiLinkSpeedMbps = info.linkSpeed
+                    if (wifiFrequencyMhz <= 0 && info.frequency > 0) wifiFrequencyMhz = info.frequency
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        val fallbackCandidates = enumeratePrivateLanCandidates()
+        val chosen = preferredWifiIps
+            .sortedWith(compareBy({ it.ifacePriority }, { ipPriority(it.ip) }))
+            .firstOrNull()
+            ?: fallbackCandidates.firstOrNull()
+
+        val combinedIps = (preferredWifiIps.map { it.ip } + fallbackCandidates.map { it.ip })
+            .distinct()
             .sortedWith(compareBy({ ipPriority(it) }))
+
+        val prefixLen = chosen?.prefixLength ?: 24
+        val broadcastIp = chosen?.let { computeBroadcastIpv4(it.ip, prefixLen) }
+
         return NetworkState(
             isWifiOrEthernet = isWifiOrEth,
             isCellular = isCell,
             isConnected = isConnected,
-            lanIpv4 = preferredWifiIps.sortedBy { ipPriority(it) }.firstOrNull() ?: combinedIps.firstOrNull(),
+            isDefaultWifiOrEthernet = isDefaultWifiOrEth,
+            isDefaultCellular = isDefaultCellular,
+            isDefaultMetered = isDefaultMetered,
+            isVpnActive = isVpnActive,
+            lanIpv4 = chosen?.ip,
+            lanPrefixLength = prefixLen,
+            lanBroadcastIpv4 = broadcastIp,
+            wifiLinkSpeedMbps = wifiLinkSpeedMbps,
+            wifiFrequencyMhz = wifiFrequencyMhz,
             allLanIpv4s = combinedIps
         )
     }
@@ -163,33 +302,51 @@ class NetworkGuard(context: Context) {
             }
         }
 
-        fun enumeratePrivateLanIpv4s(): List<String> {
-            val candidates = mutableListOf<Pair<Int, String>>()
+        fun computeBroadcastIpv4(ip: String, prefixLength: Int): String? {
+            val parts = ip.split(".")
+            if (parts.size != 4) return null
+            val prefix = prefixLength.coerceIn(0, 32)
+            var addr = 0L
+            for (p in parts) {
+                val v = p.toIntOrNull() ?: return null
+                if (v !in 0..255) return null
+                addr = (addr shl 8) or v.toLong()
+            }
+            val mask = if (prefix == 0) 0L else (0xFFFFFFFFL shl (32 - prefix)) and 0xFFFFFFFFL
+            val bcast = (addr and mask) or (mask.inv() and 0xFFFFFFFFL)
+            return "${(bcast shr 24) and 0xFF}.${(bcast shr 16) and 0xFF}.${(bcast shr 8) and 0xFF}.${bcast and 0xFF}"
+        }
+
+        private fun enumeratePrivateLanCandidates(): List<CandidateIpv4> {
+            val candidates = mutableListOf<CandidateIpv4>()
             try {
                 val interfaces = NetworkInterface.getNetworkInterfaces() ?: return emptyList()
                 for (iface in interfaces) {
                     if (!iface.isUp || iface.isLoopback || iface.isVirtual) continue
                     val name = iface.name.lowercase()
-                    if (isExcludedInterface(name)) {
-                        continue
-                    }
+                    if (isExcludedInterface(name)) continue
                     val prio = interfacePriority(name)
-                    for (addr in iface.inetAddresses) {
+                    for (ifAddr in iface.interfaceAddresses) {
+                        val addr = ifAddr.address
                         if (addr !is Inet4Address) continue
                         if (addr.isLoopbackAddress || addr.isLinkLocalAddress || addr.isMulticastAddress) continue
                         val ip = addr.hostAddress ?: continue
                         if (SecurityManager.isPrivateLanIpv4(ip) && !ip.startsWith("127.")) {
-                            candidates.add(prio to ip)
+                            val prefix = ifAddr.networkPrefixLength.toInt().let {
+                                if (it in 8..30) it else 24
+                            }
+                            candidates.add(CandidateIpv4(ip, prefix, prio))
                         }
                     }
                 }
             } catch (_: Exception) {
             }
-            // Prioritize wlan*/eth*, then prefer 192.168.x.x, 10.x.x.x, 172.16-31.x.x
             return candidates
-                .sortedWith(compareBy({ it.first }, { ipPriority(it.second) }))
-                .map { it.second }
-                .distinct()
+                .sortedWith(compareBy({ it.ifacePriority }, { ipPriority(it.ip) }))
+                .distinctBy { it.ip }
         }
+
+        fun enumeratePrivateLanIpv4s(): List<String> =
+            enumeratePrivateLanCandidates().map { it.ip }
     }
 }

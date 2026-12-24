@@ -1,6 +1,6 @@
 # Nuvio Relay — Kurulum ve Kullanım Rehberi
 
-Son güncelleme: 2026-12-23
+Son güncelleme: 2026-12-24 (`v2.0.0`)
 
 Bu rehber, **Infinix GT 20 Pro (Android 16 / XOS)** telefonunuz ve **Samsung One UI Tizen 10** TV'niz (ör. **TP-Link EX520v** modem/router üzerinden aynı yerel ağda) için adım adım kurulum, imzalama, eşleştirme ve sorun giderme adımlarını içerir.
 
@@ -11,7 +11,7 @@ Bu rehber, **Infinix GT 20 Pro (Android 16 / XOS)** telefonunuz ve **Samsung One
 ## 1. Android Telefon Kurulumu (Infinix GT 20 Pro / Android 16 / XOS)
 
 ### 1.1 APK İndirme ve Kurulum
-1. GitHub Releases sayfasından en güncel **Nuvio Relay** Android APK dosyasını (`*.apk`) indirin.
+1. GitHub Releases sayfasından en güncel **Nuvio Relay v2.0.0** Android APK dosyasını (`*.apk`) indirin.
    - Bu sürüm yalnızca `arm64-v8a` mimarisini hedefler ve Android 16 **16 KB ELF** sayfa hizalaması doğrulanmış olarak paketlenir.
 2. İsteğe bağlı: Aynı sürümdeki `SHA256SUMS.txt` dosyası ile APK özetini doğrulayın.
 3. Dosya yöneticisinden APK'yı açın; gerekirse **"Bilinmeyen uygulamalardan yükle"** iznini verin ve kurun.
@@ -29,13 +29,17 @@ Infinix XOS arayüzü, ekran kapandıktan sonra arka plan servislerini agresif �
 4. **Bildirim İzni:**
    - Android 16 `specialUse` Foreground Service kontrol bildirimi (Başlat / Durdur / Durum) ve **Hızlı Ayarlar (Quick Settings) Tile** için bildirim iznini onaylayın.
 5. **Mobil Veri Koruması:**
-   - Uygulama içindeki mobil veri koruması açık kalsın; bu sayede Wi-Fi kesilirse torrent trafiğinin mobil internet paketinizi tüketmesi engellenir.
+   - Uygulama içindeki mobil veri koruması açık kalsın; bu sayede Wi-Fi kesilirse (`registerDefaultNetworkCallback` + 4s debounce) torrent trafiğinin mobil internet paketinizi tüketmesi engellenir.
 
-### 1.3 Önerilen Önbellek Profili
+### 1.3 Önerilen Önbellek Profili ve v2.0.0 Özellikleri
+- **AUTO (Yeni kurulumlarda varsayılan):** Telefonun boş RAM miktarına (`64..384 MB`), tahmini bitrate ihtiyacına ve termal duruma göre önbellek ve bağlantı limitini otomatik ayarlar. Mevcut kayıtlı profiliniz varsa korunur.
 - **ECO (96 MB):** Daha düşük RAM kullanımı, 1080p ve orta bitrate 4K akışlar.
-- **BALANCED (192 MB):** Günlük kullanım için dengeli varsayılan profil.
+- **BALANCED (192 MB):** Günlük kullanım için dengeli sabit profil.
 - **4K REMUX (384 MB):** Yüksek bitrate 4K REMUX denemeleri için daha geniş RAM tamponu (telefonun boş RAM miktarına göre kullanın).
 - **Custom:** Read-ahead ve preload ayarlarını manuel belirlemek için.
+- **Termal Koruma:** Açık olduğunda telefon `SEVERE`/`CRITICAL` sıcaklığa ulaşırsa bağlantı limitleri otomatik kısılır.
+- **mDNS/NSD Keşfi:** Varsayılan kapalıdır; talep odaklı `UDP v2` keşfi (`NUVIO_DISCOVER_V2`) pil tasarrufu sağlar. İhtiyaç halinde Profiller ekranından açılabilir.
+- **Tek Dokunuşla Bağlantı Testi:** TV tarafındaki Relay ayarlarından hızlı bağlantı, hız ve sağlık kontrolü çalıştırılabilir.
 
 ---
 

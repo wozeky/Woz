@@ -1,6 +1,6 @@
 import { RelaySettingsStore } from "./relaySettingsStore.js";
 
-const SENSITIVE_KEY_PATTERN = /^(token|authToken|pin|x-nuvio-token|authorization|password|secret)$/i;
+const SENSITIVE_KEY_PATTERN = /^(token|authToken|pin|x-nuvio-token|authorization|password|secret|passkey|apikey|streamToken|issuedToken)$/i;
 
 export function redactSensitiveData(value, seen = new WeakSet()) {
   if (value == null) {
@@ -11,7 +11,9 @@ export function redactSensitiveData(value, seen = new WeakSet()) {
       .replace(/(\/stream\/)[^/?#\s]+(\/?)/gi, "$1[REDACTED]$2")
       .replace(/(x-nuvio-token["']?\s*[:=]\s*["']?)[^\s"',;}\]]+/gi, "$1[REDACTED]")
       .replace(/(authorization["']?\s*[:=]\s*["']?(?:bearer\s+)?)[^\s"',;}\]]+/gi, "$1[REDACTED]")
-      .replace(/([?&](?:token|pin|auth|key)=)[^&\s#]+/gi, "$1[REDACTED]");
+      .replace(/([?&](?:token|pin|auth|key|passkey|apikey)=)[^&\s#]+/gi, "$1[REDACTED]")
+      .replace(/(\/announce\/)[a-f0-9]{16,}/gi, "$1[REDACTED]")
+      .replace(/([?&]tr=)[^&\s"']+/gi, "$1[REDACTED]");
   }
   if (typeof value !== "object") {
     return value;
@@ -38,7 +40,9 @@ export function buildDiagnosticReport({
   activeSession = null,
   lastDiscovery = null,
   lastPhoneStatus = null,
+  lastTorrentStat = null,
   lastLanTest = null,
+  lastDiagnosis = null,
   risks = [],
   store = RelaySettingsStore
 } = {}) {
@@ -46,12 +50,13 @@ export function buildDiagnosticReport({
   const riskList = Array.isArray(risks) ? risks : [];
 
   const categorizedRisks = {
-    codec: riskList.filter((item) => item?.category === "CODEC_AUDIO_UNSUPPORTED"),
+    codec: riskList.filter((item) => item?.category === "CODEC_AUDIO_UNSUPPORTED" || item?.category === "CODEC_AUDIO_CONVERSION_AVAILABLE"),
     torrentSwarm: riskList.filter((item) => item?.category === "TORRENT_SWARM_SLOW"),
     lan: riskList.filter((item) => item?.category === "LAN_BOTTLENECK"),
     highBitrate: riskList.filter((item) => item?.category === "HIGH_BITRATE_REMUX")
   };
 
+  const diag = lastDiagnosis || lastTorrentStat?.diagnosis || null;
   const report = {
     generatedAt: new Date().toISOString(),
     config: settingsSnapshot,
@@ -61,6 +66,7 @@ export function buildDiagnosticReport({
           deviceName: activeSession.phone?.name || "",
           ip: activeSession.phone?.lastIp || "",
           port: activeSession.phone?.port || 8765,
+          sessionId: activeSession.sessionId || "",
           infoHash: activeSession.infoHash || "",
           fileIdx: activeSession.fileIdx ?? -1,
           playbackUrl: redactSensitiveData(activeSession.playbackUrl || ""),
@@ -74,10 +80,30 @@ export function buildDiagnosticReport({
           elapsedMs: lastDiscovery.elapsedMs ?? 0,
           onlineCount: Array.isArray(lastDiscovery.online) ? lastDiscovery.online.length : 0,
           selectedDeviceId: lastDiscovery.selected?.deviceId || null,
-          selectedDeviceName: lastDiscovery.selected?.name || null
+          selectedDeviceName: lastDiscovery.selected?.name || null,
+          diagnostics: lastDiscovery.diagnostics || null
         }
       : null,
     phoneStatus: lastPhoneStatus || null,
+    streamHealth: lastTorrentStat
+      ? {
+          runwaySec: lastTorrentStat.runwaySec ?? 0,
+          predictedStallSec: lastTorrentStat.predictedStallSec ?? -1,
+          headOfLineBlocked: Boolean(lastTorrentStat.headOfLineBlocked),
+          contiguousAheadBytes: lastTorrentStat.contiguousAheadBytes ?? 0,
+          upstreamWaitAvgMs: lastTorrentStat.upstreamWaitAvgMs ?? 0,
+          downstreamWaitAvgMs: lastTorrentStat.downstreamWaitAvgMs ?? 0,
+          ttfbMs: lastTorrentStat.ttfbMs ?? 0
+        }
+      : null,
+    rootCauseDiagnosis: diag
+      ? {
+          cause: diag.cause || "HEALTHY",
+          confidencePct: Number(diag.confidencePct) || 0,
+          detail: diag.detail || "",
+          recommendation: diag.recommendation || ""
+        }
+      : null,
     lanSpeedTest: lastLanTest
       ? {
           rttMs: lastLanTest.rttMs ?? null,
@@ -97,7 +123,7 @@ export function buildDiagnosticReport({
 export function formatDiagnosticText(report = {}) {
   const safe = redactSensitiveData(report || {});
   const lines = [];
-  lines.push("Nuvio Relay Diagnostics");
+  lines.push("Nuvio Relay Diagnostics v2");
   lines.push(`Generated: ${safe.generatedAt || "unknown"}`);
   lines.push("");
 
@@ -112,6 +138,14 @@ export function formatDiagnosticText(report = {}) {
     lines.push("");
   }
 
+  if (safe.rootCauseDiagnosis) {
+    lines.push("[Root Cause Diagnosis]");
+    lines.push(`Cause: ${safe.rootCauseDiagnosis.cause} (${safe.rootCauseDiagnosis.confidencePct}%)`);
+    if (safe.rootCauseDiagnosis.detail) lines.push(`Detail: ${safe.rootCauseDiagnosis.detail}`);
+    if (safe.rootCauseDiagnosis.recommendation) lines.push(`Action: ${safe.rootCauseDiagnosis.recommendation}`);
+    lines.push("");
+  }
+
   lines.push("[Active Session]");
   if (safe.activeSession) {
     lines.push(`Phone: ${safe.activeSession.deviceName || safe.activeSession.deviceId} (${safe.activeSession.ip}:${safe.activeSession.port})`);
@@ -121,6 +155,13 @@ export function formatDiagnosticText(report = {}) {
     lines.push("No active relay session.");
   }
   lines.push("");
+
+  if (safe.streamHealth) {
+    lines.push("[Stream Health]");
+    lines.push(`Runway: ${safe.streamHealth.runwaySec}s | Stall ETA: ${safe.streamHealth.predictedStallSec}s | HoL Blocked: ${safe.streamHealth.headOfLineBlocked ? "Yes" : "No"}`);
+    lines.push(`Proxy Wait: upstream ${safe.streamHealth.upstreamWaitAvgMs}ms, downstream ${safe.streamHealth.downstreamWaitAvgMs}ms, TTFB ${safe.streamHealth.ttfbMs}ms`);
+    lines.push("");
+  }
 
   lines.push("[LAN Speed Test]");
   if (safe.lanSpeedTest) {
@@ -138,6 +179,11 @@ export function formatDiagnosticText(report = {}) {
     lines.push(`Online Paired Phones: ${safe.discovery.onlineCount}`);
     lines.push(`Scanned Subnet: ${safe.discovery.scannedSubnet || "Last-known IP only"}`);
     lines.push(`Elapsed: ${safe.discovery.elapsedMs} ms`);
+    if (safe.discovery.diagnostics) {
+      const d = safe.discovery.diagnostics;
+      lines.push(`TV Network: ${d.tvIp || "unknown"} (/${d.prefixLength || 24}, gw ${d.gateway || "unknown"})`);
+      lines.push(`Reason: ${d.reason} | UDP: ${d.udpFound ?? 0} | L1: ${d.layer1Matched ?? 0} | L2: ${d.layer2Scanned ?? 0}`);
+    }
   } else {
     lines.push("No discovery run yet.");
   }

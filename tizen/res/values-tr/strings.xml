@@ -4106,4 +4106,23 @@
     <string name="rewatch_prompt_subtitle">Simkl\'de bir yeniden izleme oturumu başlatılsın mı?</string>
     <string name="rewatch_prompt_dismiss">Hayır</string>
     <string name="rewatch_prompt_confirm">Evet</string>
+    <string name="settings_relay_engine_mode_title">Nuvio Relay Motor Modu</string>
+    <string name="settings_relay_engine_mode_subtitle">Torrent yayınlarının eşleşmiş Android telefonda mı, TV EngineFS yedeğinde mi yoksa yalnızca içeride mi çalışacağını seçin</string>
+    <string name="settings_relay_fallback_title">EngineFS Yedeğine İzin Ver</string>
+    <string name="settings_relay_fallback_subtitle">Eşleşmiş telefon erişilemezse TV\'nin yerel EngineFS servisine geri dön</string>
+    <string name="settings_relay_failover_title">Yedek Telefona Otomatik Geçiş</string>
+    <string name="settings_relay_failover_subtitle">Aktif telefon yayın sırasında koparsa diğer eşleşmiş telefona kaldığınız yerden geçin</string>
+    <string name="settings_relay_audio_auto_title">Uyumlu Sesi Otomatik Seç</string>
+    <string name="settings_relay_audio_auto_subtitle">Samsung Tizen AVPlay\'de sessiz TrueHD/DTS yerine AC-3/E-AC-3/AAC izlerini tercih et</string>
+    <string name="settings_relay_warnings_title">Kodek ve Donma Riski Uyarıları</string>
+    <string name="settings_relay_warnings_subtitle">Ses kodek uyumluluğu, torrent swarm hızı ve LAN aktarım hızı için ayrı teşhis uyarıları göster</string>
+    <string name="settings_relay_scan_pair_title">Ağda Telefon Tara ve Eşleştir</string>
+    <string name="settings_relay_scan_pair_subtitle">Ağınızdaki Nuvio Relay yüklü Android telefonları bulun ve 6 haneli PIN veya tek dokunuş onayı ile eşleştirin</string>
+    <string name="settings_relay_speedtest_title">Telefon ↔ TV LAN Hız Testi</string>
+    <string name="settings_relay_quick_check_title">Tek Dokunuş Bağlantı Testi</string>
+    <string name="settings_relay_quick_check_subtitle">TV alt ağını, eşleşmiş telefonları, motor sağlığını ve LAN erişimini kontrol et</string>
+    <string name="settings_relay_quick_check_btn">Kontrol Et</string>
+    <string name="settings_relay_diagnostics_title">Relay Teşhis Raporunu Gör</string>
+    <string name="settings_relay_diagnostics_subtitle">Ayrıştırılmış Torrent Swarm, LAN, Ses Kodeği ve AVPlay durumunu inceleyin (gizli bilgiler maskeli)</string>
+    <string name="settings_relay_view_btn">Aç</string>
 </resources>

@@ -92,11 +92,90 @@ class AudioCompatAnalyzerTest {
         assertTrue(result.audioTracks.isEmpty())
     }
 
-    private fun buildSyntheticMkv(trackEntries: List<ByteArray>): ByteArray {
+    @Test
+    fun parsesInfoDurationFrontCuesHdr10SubtitlesAndSkipsCommentary() {
+        val seekHead = ebmlElement(
+            byteArrayOf(0x11, 0x4D, 0x9B.toByte(), 0x74),
+            ebmlElement(
+                byteArrayOf(0x4D, 0xBB.toByte()),
+                ebmlElement(byteArrayOf(0x53, 0xAB.toByte()), byteArrayOf(0x1C, 0x53, 0xBB.toByte(), 0x6B))
+            )
+        )
+        val durationBytes = java.nio.ByteBuffer.allocate(8).putDouble(5400_000.0).array() // 90 min at 1ms scale
+        val infoEl = ebmlElement(
+            byteArrayOf(0x15, 0x49, 0xA9.toByte(), 0x66),
+            ebmlElement(byteArrayOf(0x2A, 0xD7.toByte(), 0xB1.toByte()), byteArrayOf(0x0F, 0x42, 0x40)) + // 1_000_000 ns
+                ebmlElement(byteArrayOf(0x44, 0x89.toByte()), durationBytes)
+        )
+        val colourEl = ebmlElement(
+            byteArrayOf(0x55, 0xB0.toByte()),
+            ebmlElement(byteArrayOf(0x55, 0xBA.toByte()), byteArrayOf(16)) // HDR10 PQ
+        )
+        val videoDetails = ebmlElement(
+            byteArrayOf(0xE0.toByte()),
+            ebmlElement(byteArrayOf(0xB0.toByte()), byteArrayOf(0x0F, 0x00)) + // 3840
+                ebmlElement(byteArrayOf(0xBA.toByte()), byteArrayOf(0x08, 0x70)) + // 2160
+                colourEl
+        )
+        val videoEntry = ebmlElement(
+            byteArrayOf(0xAE.toByte()),
+            ebmlElement(byteArrayOf(0xD7.toByte()), byteArrayOf(1)) +
+                ebmlElement(byteArrayOf(0x83.toByte()), byteArrayOf(1)) +
+                ebmlElement(byteArrayOf(0x86.toByte()), "V_MPEGH/ISO/HEVC".toByteArray(StandardCharsets.UTF_8)) +
+                videoDetails
+        )
+        val commentary = buildTrackEntry(
+            trackNum = 2,
+            trackType = 2,
+            codecId = "A_EAC3",
+            language = "eng",
+            name = "Director Commentary",
+            channels = 2
+        )
+        val mainEac3 = buildTrackEntry(
+            trackNum = 3,
+            trackType = 2,
+            codecId = "A_AC3",
+            language = "eng",
+            name = "Main Surround",
+            channels = 6
+        )
+        val subTrack = buildTrackEntry(
+            trackNum = 4,
+            trackType = 17,
+            codecId = "S_TEXT/UTF8",
+            language = "tur",
+            name = "Turkish SRT"
+        )
+        val mkv = buildSyntheticMkv(listOf(videoEntry, commentary, mainEac3, subTrack), prefixElements = listOf(seekHead, infoEl))
+        val result = AudioCompatAnalyzer.analyze(mkv)
+
+        assertTrue(result.isMatroska)
+        assertTrue(result.hasFrontCues)
+        assertEquals(5400.0, result.durationSeconds ?: 0.0, 0.5)
+        assertEquals(1, result.videoTracks.size)
+        assertEquals(3840, result.videoTracks[0].pixelWidth)
+        assertEquals(2160, result.videoTracks[0].pixelHeight)
+        assertEquals("HDR10", result.videoTracks[0].hdrFormat)
+        assertEquals(1, result.subtitleTracks.size)
+        assertEquals("S_TEXT/UTF8", result.subtitleTracks[0].codecId)
+        assertEquals(2, result.audioTracks.size)
+        assertTrue(result.audioTracks[0].isCommentary)
+        // Main non-commentary AC-3 (index 1) must beat commentary E-AC-3 (index 0)
+        assertEquals(1, result.recommendedAudioTrackIndex)
+    }
+
+    private fun buildSyntheticMkv(
+        trackEntries: List<ByteArray>,
+        prefixElements: List<ByteArray> = emptyList()
+    ): ByteArray {
         val tracksBody = ByteArrayOutputStream()
         trackEntries.forEach { tracksBody.write(it) }
         val tracksEl = ebmlElement(byteArrayOf(0x16, 0x54, 0xAE.toByte(), 0x6B), tracksBody.toByteArray())
-        val segmentEl = ebmlElement(byteArrayOf(0x18, 0x53, 0x80.toByte(), 0x67), tracksEl)
+        val segBody = ByteArrayOutputStream()
+        prefixElements.forEach { segBody.write(it) }
+        segBody.write(tracksEl)
+        val segmentEl = ebmlElement(byteArrayOf(0x18, 0x53, 0x80.toByte(), 0x67), segBody.toByteArray())
 
         val ebmlHeader = ebmlElement(
             byteArrayOf(0x1A, 0x45, 0xDF.toByte(), 0xA3.toByte()),
