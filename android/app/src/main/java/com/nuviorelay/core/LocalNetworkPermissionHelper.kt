@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.PowerManager
 import android.system.ErrnoException
 import android.system.OsConstants
+import java.util.Locale
 
 /**
  * Forward-compatible readiness helper for Android 17 (API 37+) Local Network Permission
@@ -54,7 +55,7 @@ object LocalNetworkPermissionHelper {
             if (cur is ErrnoException && (cur.errno == OsConstants.EPERM || cur.errno == OsConstants.EACCES)) {
                 return true
             }
-            val msg = cur.message?.lowercase().orEmpty()
+            val msg = cur.message?.lowercase(Locale.US).orEmpty()
             if (msg.contains("eperm") || msg.contains("operation not permitted") || msg.contains("local network")) {
                 return true
             }

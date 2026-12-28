@@ -517,17 +517,24 @@ export async function findReadyPairedPhone({
   let scannedSubnet = null;
   let layer2Scanned = 0;
   if (!hasReadyPhone() && allowSubnetScan) {
-    const hosts =
+    let hosts =
       subnetPrefix && isValidIpv4Prefix(subnetPrefix)
         ? buildPrioritizedHostList(subnetPrefix).filter((ip) => !triedIps.has(ip))
         : buildSmartHostList(tvProfile, { pairedPhones: candidates }).filter((ip) => !triedIps.has(ip));
+
+    if (!hosts.length) {
+      const fallbackPrefix = detectLocalSubnetPrefix({ pairedPhones: candidates, store, runtime });
+      hosts = buildPrioritizedHostList(fallbackPrefix).filter((ip) => !triedIps.has(ip));
+    }
 
     scannedSubnet = subnetPrefix && isValidIpv4Prefix(subnetPrefix)
       ? subnetPrefix
       : (tvProfile.prefix ? `${tvProfile.prefix}.0/${tvProfile.prefixLength}` : detectLocalSubnetPrefix({ pairedPhones: candidates, store, runtime }));
 
     await runWithConcurrency(hosts, concurrency, async (ip) => {
-      if (hasReadyPhone() && onlineByDeviceId.size >= candidates.length) {
+      // Stop scanning as soon as any ready paired phone is found so an offline
+      // backup phone never stalls discovery for 20-40 seconds across the whole subnet.
+      if (hasReadyPhone()) {
         return;
       }
       layer2Scanned += 1;

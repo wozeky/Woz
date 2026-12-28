@@ -26,6 +26,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -40,6 +42,7 @@ import com.nuviorelay.R
 import com.nuviorelay.core.LiveMetrics
 import com.nuviorelay.core.LogEntry
 import com.nuviorelay.ui.theme.RelayColors
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import java.io.File
 import java.text.SimpleDateFormat
@@ -49,12 +52,13 @@ import java.util.Locale
 @Composable
 fun DiagnosticsScreen(
     metrics: LiveMetrics,
-    logs: List<LogEntry>,
+    logsFlow: StateFlow<List<LogEntry>>,
     onExportReport: suspend (format: String) -> File?,
     onClearLogs: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val logs by logsFlow.collectAsState()
 
     Column(
         modifier = Modifier

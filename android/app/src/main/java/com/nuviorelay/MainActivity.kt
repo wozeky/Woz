@@ -33,7 +33,6 @@ class MainActivity : ComponentActivity() {
         } else {
             Resources.getSystem().configuration.locales[0]
         }
-        Locale.setDefault(locale)
         val cfg = Configuration(newBase.resources.configuration)
         cfg.setLocale(locale)
         super.attachBaseContext(newBase.createConfigurationContext(cfg))

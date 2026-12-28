@@ -7,6 +7,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import java.util.Locale
 
 data class TorrentFileInfo(
     val id: Int,
@@ -64,9 +65,9 @@ class TorrServerClient(
 ) {
     constructor(port: Int) : this({ "http://127.0.0.1:$port" })
 
-    fun echo(): Boolean {
+    fun echo(timeoutMs: Int = 2_000): Boolean {
         return try {
-            val conn = openConnection("/echo", "GET", 2_000, 2_000)
+            val conn = openConnection("/echo", "GET", timeoutMs, timeoutMs)
             try {
                 conn.responseCode in 200..299
             } finally {
@@ -107,7 +108,7 @@ class TorrServerClient(
             if (!poster.isNullOrBlank()) put("poster", poster)
             put("save_to_db", saveToDb)
         }
-        val resp = postJson("/torrents", payload, readTimeoutMs = 30_000) ?: return null
+        val resp = postJson("/torrents", payload, readTimeoutMs = 22_000) ?: return null
         if (resp.code !in 200..299 || resp.body.isBlank()) return null
         return try {
             parseTorrentStat(JSONObject(resp.body))
@@ -119,7 +120,7 @@ class TorrServerClient(
     fun getTorrentStat(hash: String): TorrentStat? {
         val payload = JSONObject().apply {
             put("action", "get")
-            put("hash", hash.lowercase().trim())
+            put("hash", hash.lowercase(Locale.US).trim())
         }
         val resp = postJson("/torrents", payload) ?: return null
         if (resp.code !in 200..299 || resp.body.isBlank()) return null
@@ -133,7 +134,7 @@ class TorrServerClient(
     fun dropTorrent(hash: String): Boolean {
         val payload = JSONObject().apply {
             put("action", "drop")
-            put("hash", hash.lowercase().trim())
+            put("hash", hash.lowercase(Locale.US).trim())
         }
         val resp = postJson("/torrents", payload) ?: return false
         return resp.code in 200..299
@@ -142,18 +143,18 @@ class TorrServerClient(
     fun removeTorrent(hash: String): Boolean {
         val payload = JSONObject().apply {
             put("action", "rem")
-            put("hash", hash.lowercase().trim())
+            put("hash", hash.lowercase(Locale.US).trim())
         }
         val resp = postJson("/torrents", payload) ?: return false
         return resp.code in 200..299
     }
 
-    fun listTorrents(): List<TorrentStat> {
+    fun listTorrentsOrNull(): List<TorrentStat>? {
         val payload = JSONObject().apply {
             put("action", "list")
         }
-        val resp = postJson("/torrents", payload) ?: return emptyList()
-        if (resp.code !in 200..299 || resp.body.isBlank()) return emptyList()
+        val resp = postJson("/torrents", payload) ?: return null
+        if (resp.code !in 200..299 || resp.body.isBlank()) return null
         return try {
             val arr = JSONArray(resp.body)
             buildList {
@@ -163,14 +164,16 @@ class TorrServerClient(
                 }
             }
         } catch (_: Exception) {
-            emptyList()
+            null
         }
     }
+
+    fun listTorrents(): List<TorrentStat> = listTorrentsOrNull() ?: emptyList()
 
     fun getCacheStat(hash: String): CacheStat? {
         val payload = JSONObject().apply {
             put("action", "get")
-            put("hash", hash.lowercase().trim())
+            put("hash", hash.lowercase(Locale.US).trim())
         }
         val resp = postJson("/cache", payload) ?: return null
         if (resp.code !in 200..299 || resp.body.isBlank()) return null
@@ -192,7 +195,7 @@ class TorrServerClient(
         onConnReady: (HttpURLConnection) -> Unit
     ): Boolean {
         val encodedName = encodePathSegment(fileName)
-        val encodedHash = URLEncoder.encode(hash.lowercase().trim(), "UTF-8")
+        val encodedHash = URLEncoder.encode(hash.lowercase(Locale.US).trim(), "UTF-8")
         val path = "/stream/$encodedName?link=$encodedHash&index=$fileIdx&preload"
         return try {
             val conn = openConnection(path, "GET", connectTimeoutMs, 60_000)
@@ -215,7 +218,7 @@ class TorrServerClient(
 
     fun buildStreamUrl(hash: String, fileIdx: Int, fileName: String): String {
         val encodedName = encodePathSegment(fileName)
-        val encodedHash = URLEncoder.encode(hash.lowercase().trim(), "UTF-8")
+        val encodedHash = URLEncoder.encode(hash.lowercase(Locale.US).trim(), "UTF-8")
         return "${baseUrlProvider().trimEnd('/')}/stream/$encodedName?link=$encodedHash&index=$fileIdx&play"
     }
 
@@ -323,7 +326,7 @@ class TorrServerClient(
             }
 
             val videoFiles = files.filter { f ->
-                val ext = f.path.substringAfterLast('.', "").lowercase()
+                val ext = f.path.substringAfterLast('.', "").lowercase(Locale.US)
                 ext in VIDEO_EXTENSIONS
             }
             val rawPool = videoFiles.ifEmpty { files }
@@ -333,17 +336,17 @@ class TorrServerClient(
             // 2. Exact or basename match against hintFilename
             val cleanHint = hintFilename?.trim()?.takeIf { it.isNotEmpty() }
             if (cleanHint != null) {
-                val hintBase = cleanHint.substringAfterLast('/').substringAfterLast('\\').lowercase()
+                val hintBase = cleanHint.substringAfterLast('/').substringAfterLast('\\').lowercase(Locale.US)
                 pool.firstOrNull { it.path.equals(cleanHint, ignoreCase = true) }?.let { return it }
                 pool.firstOrNull {
-                    it.path.substringAfterLast('/').substringAfterLast('\\').lowercase() == hintBase
+                    it.path.substringAfterLast('/').substringAfterLast('\\').lowercase(Locale.US) == hintBase
                 }?.let { return it }
                 // Check normalized match ignoring punctuation differences
                 val hintStem = hintBase.substringBeforeLast('.').replace(Regex("[^a-z0-9]"), "")
                 if (hintStem.length >= 4) {
                     rawPool.firstOrNull {
                         val fStem = it.path.substringAfterLast('/').substringAfterLast('\\')
-                            .lowercase().substringBeforeLast('.').replace(Regex("[^a-z0-9]"), "")
+                            .lowercase(Locale.US).substringBeforeLast('.').replace(Regex("[^a-z0-9]"), "")
                         fStem == hintStem
                     }?.let { return it }
                 }
@@ -478,7 +481,7 @@ class TorrServerClient(
                 }
             }
             return TorrentStat(
-                hash = obj.optString("hash", "").lowercase(),
+                hash = obj.optString("hash", "").lowercase(Locale.US),
                 title = obj.optString("title", obj.optString("name", "")),
                 stat = obj.optInt("stat", 0),
                 statString = obj.optString("stat_string", ""),

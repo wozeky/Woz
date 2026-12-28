@@ -238,4 +238,263 @@ class SessionIsolationAndBackpressureTest {
             gw.stop()
         }
     }
+
+    @Test
+    fun streamPoolServesMoreThanTwoConcurrentStreamsWithoutQueueStarvation() {
+        val allEntered = CountDownLatch(5)
+        val release = CountDownLatch(1)
+        val upstream = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val upPort = upstream.localPort
+        Thread({
+            while (!upstream.isClosed) {
+                val c = try { upstream.accept() } catch (_: SocketException) { break }
+                Thread {
+                    c.use { s ->
+                        val r = BufferedReader(InputStreamReader(s.getInputStream(), StandardCharsets.ISO_8859_1))
+                        r.readLine() ?: return@use
+                        while (true) {
+                            val line = r.readLine() ?: break
+                            if (line.isEmpty()) break
+                        }
+                        allEntered.countDown()
+                        release.await(5, TimeUnit.SECONDS)
+                        val body = "hello-hdr-stream".toByteArray(StandardCharsets.UTF_8)
+                        val hdr = "HTTP/1.1 200 OK\r\nContent-Type: video/x-matroska\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n"
+                        s.getOutputStream().write(hdr.toByteArray(StandardCharsets.ISO_8859_1))
+                        s.getOutputStream().write(body)
+                        s.getOutputStream().flush()
+                    }
+                }.apply { isDaemon = true; start() }
+            }
+        }, "ConcurrentUpstream").apply { isDaemon = true; start() }
+
+        val sec = SecurityManager(InMemorySecretStorage())
+        val backend = object : EngineBackend {
+            override fun isReady() = true
+            override fun addTorrent(link: String, title: String?) = TorrentStat(
+                hash = hash,
+                title = "4K HDR Movie",
+                stat = 3,
+                statString = "Working",
+                downloadSpeedBps = 2_000_000L,
+                uploadSpeedBps = 0L,
+                connectedSeeders = 10,
+                activePeers = 15,
+                totalPeers = 25,
+                preloadSize = 1000L,
+                preloadedBytes = 1000L,
+                torrentSize = 16L,
+                files = listOf(TorrentFileInfo(1, "movie.2160p.HDR10.mkv", 16L))
+            )
+            override fun getTorrentStat(hash: String) = addTorrent("", null)
+            override fun dropTorrent(hash: String) = true
+            override fun getCacheStat(hash: String) = CacheStat(1024L, 4096L)
+            override fun preloadTorrent(hash: String, fileIdx: Int, fileName: String) = true
+            override fun buildStreamUrl(hash: String, fileIdx: Int, fileName: String) = "http://127.0.0.1:$upPort/stream"
+        }
+        val gw = RelayGatewayServer(
+            port = 0,
+            deviceNameProvider = { "Relay" },
+            securityManager = sec,
+            engineBackend = backend,
+            statusProvider = object : StatusProvider { override fun getStatusJson(activeStreams: Int, lanSpeedBps: Long) = JSONObject().put("engineReady", true) },
+            diagnosticsProvider = object : DiagnosticsProvider {
+                override fun getDiagnosticsJson() = JSONObject()
+                override fun log(level: String, tag: String, message: String) {}
+            },
+            bindAddress = InetAddress.getByName("127.0.0.1"),
+            maxStreamThreads = 6,
+            maxStreamQueue = 6
+        )
+        gw.start()
+        try {
+            val base = "http://127.0.0.1:${gw.actualPort}"
+            val pin = sec.generatePin()
+            val tok = JSONObject(req(base, "POST", "/api/v1/pair/request", body = JSONObject().put("tvId", "tv-hdr").put("tvName", "TV").put("pin", pin).toString()).third).getString("token")
+            val prep = JSONObject(req(base, "POST", "/api/v1/torrents/prepare", mapOf("X-Nuvio-Token" to tok), JSONObject().put("infoHash", hash).put("preload", false).toString()).third)
+            val streamPath = prep.getString("streamUrl")
+
+            val okCount = AtomicInteger(0)
+            val threads = (1..5).map {
+                Thread {
+                    val (code, _, body) = req(base, "GET", streamPath)
+                    if (code == 200 && body == "hello-hdr-stream") okCount.incrementAndGet()
+                }.apply { start() }
+            }
+            val concurrent = allEntered.await(3, TimeUnit.SECONDS)
+            release.countDown()
+            threads.forEach { it.join(5_000L) }
+            assertTrue("All 5 concurrent streams must enter upstream without core-pool queue deadlock", concurrent)
+            assertEquals(5, okCount.get())
+        } finally {
+            release.countDown()
+            gw.stop()
+            upstream.close()
+        }
+    }
+
+    @Test
+    fun dropTorrentImmediatelyClosesActiveStreamForSession() {
+        val streamStarted = CountDownLatch(1)
+        val releaseUpstream = CountDownLatch(1)
+        val upstream = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val upPort = upstream.localPort
+        Thread({
+            while (!upstream.isClosed) {
+                val c = try { upstream.accept() } catch (_: SocketException) { break }
+                Thread {
+                    c.use { s ->
+                        val r = BufferedReader(InputStreamReader(s.getInputStream(), StandardCharsets.ISO_8859_1))
+                        r.readLine() ?: return@use
+                        while (true) {
+                            val line = r.readLine() ?: break
+                            if (line.isEmpty()) break
+                        }
+                        val hdr = "HTTP/1.1 200 OK\r\nContent-Type: video/x-matroska\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n"
+                        s.getOutputStream().write(hdr.toByteArray(StandardCharsets.ISO_8859_1))
+                        s.getOutputStream().write(ByteArray(1024) { 7 })
+                        s.getOutputStream().flush()
+                        streamStarted.countDown()
+                        releaseUpstream.await(10, TimeUnit.SECONDS)
+                    }
+                }.apply { isDaemon = true; start() }
+            }
+        }, "HangingUpstream").apply { isDaemon = true; start() }
+
+        val sec = SecurityManager(InMemorySecretStorage())
+        val backend = object : EngineBackend {
+            override fun isReady() = true
+            override fun addTorrent(link: String, title: String?) = TorrentStat(
+                hash = hash,
+                title = "Long Stream",
+                stat = 3,
+                statString = "Working",
+                downloadSpeedBps = 1_000_000L,
+                uploadSpeedBps = 0L,
+                connectedSeeders = 2,
+                activePeers = 4,
+                totalPeers = 5,
+                preloadSize = 1024L,
+                preloadedBytes = 1024L,
+                torrentSize = 1048576L,
+                files = listOf(TorrentFileInfo(1, "movie.mkv", 1048576L))
+            )
+            override fun getTorrentStat(hash: String) = addTorrent("", null)
+            override fun dropTorrent(hash: String) = true
+            override fun getCacheStat(hash: String) = CacheStat(1024L, 4096L)
+            override fun preloadTorrent(hash: String, fileIdx: Int, fileName: String) = true
+            override fun buildStreamUrl(hash: String, fileIdx: Int, fileName: String) = "http://127.0.0.1:$upPort/stream"
+        }
+        val gw = RelayGatewayServer(
+            port = 0,
+            deviceNameProvider = { "Relay" },
+            securityManager = sec,
+            engineBackend = backend,
+            statusProvider = object : StatusProvider { override fun getStatusJson(activeStreams: Int, lanSpeedBps: Long) = JSONObject().put("engineReady", true) },
+            diagnosticsProvider = object : DiagnosticsProvider {
+                override fun getDiagnosticsJson() = JSONObject()
+                override fun log(level: String, tag: String, message: String) {}
+            },
+            bindAddress = InetAddress.getByName("127.0.0.1")
+        )
+        gw.start()
+        try {
+            val base = "http://127.0.0.1:${gw.actualPort}"
+            val pin = sec.generatePin()
+            val tok = JSONObject(req(base, "POST", "/api/v1/pair/request", body = JSONObject().put("tvId", "tv-drop").put("tvName", "TV").put("pin", pin).toString()).third).getString("token")
+            val prep = JSONObject(req(base, "POST", "/api/v1/torrents/prepare", mapOf("X-Nuvio-Token" to tok), JSONObject().put("infoHash", hash).put("sessionId", "s-drop").put("preload", false).toString()).third)
+            val streamPath = prep.getString("streamUrl")
+            val targetStreamUrl = if (streamPath.startsWith("http://") || streamPath.startsWith("https://")) {
+                streamPath
+            } else {
+                "$base$streamPath"
+            }
+
+            val clientUnblocked = CountDownLatch(1)
+            val readerThread = Thread {
+                try {
+                    val conn = (URL(targetStreamUrl).openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 5_000
+                        readTimeout = 8_000
+                    }
+                    conn.inputStream.use { inp ->
+                        val buf = ByteArray(1024)
+                        while (inp.read(buf) > 0) {
+                            // keep reading until server drops the stream
+                        }
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    clientUnblocked.countDown()
+                }
+            }.apply { start() }
+
+            assertTrue(streamStarted.await(3, TimeUnit.SECONDS))
+            Thread.sleep(150L)
+            val dropResp = JSONObject(req(base, "POST", "/api/v1/torrents/drop", mapOf("X-Nuvio-Token" to tok), JSONObject().put("hash", hash).put("sessionId", "s-drop").toString()).third)
+            assertTrue("Expected active stream to be closed on drop", dropResp.getInt("closedStreams") >= 1)
+            assertTrue("Client stream reader should unblock immediately after drop", clientUnblocked.await(3, TimeUnit.SECONDS))
+            readerThread.join(2_000L)
+        } finally {
+            releaseUpstream.countDown()
+            gw.stop()
+            upstream.close()
+        }
+    }
+
+    @Test
+    fun upstreamConnectionFailureBeforeHeadersReturns502() {
+        val closedSocket = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val unusedPort = closedSocket.localPort
+        closedSocket.close()
+
+        val sec = SecurityManager(InMemorySecretStorage())
+        val backend = object : EngineBackend {
+            override fun isReady() = true
+            override fun addTorrent(link: String, title: String?) = TorrentStat(
+                hash = hash,
+                title = "Broken Upstream",
+                stat = 3,
+                statString = "Working",
+                downloadSpeedBps = 0L,
+                uploadSpeedBps = 0L,
+                connectedSeeders = 0,
+                activePeers = 0,
+                totalPeers = 0,
+                preloadSize = 0L,
+                preloadedBytes = 0L,
+                torrentSize = 1024L,
+                files = listOf(TorrentFileInfo(1, "movie.mkv", 1024L))
+            )
+            override fun getTorrentStat(hash: String) = addTorrent("", null)
+            override fun dropTorrent(hash: String) = true
+            override fun getCacheStat(hash: String) = CacheStat(0L, 4096L)
+            override fun preloadTorrent(hash: String, fileIdx: Int, fileName: String) = true
+            override fun buildStreamUrl(hash: String, fileIdx: Int, fileName: String) = "http://127.0.0.1:$unusedPort/stream"
+        }
+        val gw = RelayGatewayServer(
+            port = 0,
+            deviceNameProvider = { "Relay" },
+            securityManager = sec,
+            engineBackend = backend,
+            statusProvider = object : StatusProvider { override fun getStatusJson(activeStreams: Int, lanSpeedBps: Long) = JSONObject().put("engineReady", true) },
+            diagnosticsProvider = object : DiagnosticsProvider {
+                override fun getDiagnosticsJson() = JSONObject()
+                override fun log(level: String, tag: String, message: String) {}
+            },
+            bindAddress = InetAddress.getByName("127.0.0.1")
+        )
+        gw.start()
+        try {
+            val base = "http://127.0.0.1:${gw.actualPort}"
+            val pin = sec.generatePin()
+            val tok = JSONObject(req(base, "POST", "/api/v1/pair/request", body = JSONObject().put("tvId", "tv-502").put("tvName", "TV").put("pin", pin).toString()).third).getString("token")
+            val prep = JSONObject(req(base, "POST", "/api/v1/torrents/prepare", mapOf("X-Nuvio-Token" to tok), JSONObject().put("infoHash", hash).put("preload", false).toString()).third)
+            val (code, _, body) = req(base, "GET", prep.getString("streamUrl"))
+            assertEquals(502, code)
+            assertTrue(body.contains("Upstream stream unavailable"))
+        } finally {
+            gw.stop()
+        }
+    }
 }

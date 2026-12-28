@@ -54,7 +54,6 @@ fun NuvioRelayRoot(
     val pinState by app.securityManager.pinState.collectAsState()
     val pendingRequests by app.securityManager.pendingRequests.collectAsState()
     val pairedDevices by app.securityManager.pairedDevices.collectAsState()
-    val logs by app.diagnostics.logs.collectAsState()
 
     val tabs = remember {
         listOf(
@@ -129,9 +128,9 @@ fun NuvioRelayRoot(
                 1 -> ProfilesScreen(
                     config = config,
                     onApplyConfig = { updated ->
-                        val previousResolved = app.configStore.current().resolve()
+                        val previousConfig = app.configStore.current()
                         val saved = app.configStore.set(updated)
-                        if (saved.resolve() != previousResolved) {
+                        if (saved != previousConfig) {
                             RelayForegroundService.applyConfig(context)
                         }
                     },
@@ -162,7 +161,7 @@ fun NuvioRelayRoot(
                 )
                 3 -> DiagnosticsScreen(
                     metrics = metrics,
-                    logs = logs,
+                    logsFlow = app.diagnostics.logs,
                     onExportReport = { format ->
                         withContext(Dispatchers.IO) {
                             try {

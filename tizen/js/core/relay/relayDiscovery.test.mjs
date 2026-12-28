@@ -290,3 +290,38 @@ test("buildSmartHostList expands /23, skips TV IP and gateway, and caps at 768",
   });
   assert.equal(diag.reason, "TV_OFFLINE");
 });
+
+test("Layer 2 stops scanning immediately once any ready paired phone is found even if another paired phone is offline", async () => {
+  resetDiscoveryState();
+  const store = makeStore([
+    { deviceId: "phone-1", name: "Online Phone", lastIp: "192.168.1.10", port: 8765, token: "t1", priority: 0 },
+    { deviceId: "phone-2", name: "Offline Backup", lastIp: "192.168.1.20", port: 8765, token: "t2", priority: 1 }
+  ]);
+  const res = await findReadyPairedPhone({
+    store,
+    subnetPrefix: "192.168.1",
+    allowSubnetScan: true,
+    allowUdpDiscovery: false,
+    concurrency: 4,
+    statusImpl: async () => ({ engineReady: true, activeStreams: 0 }),
+    pingImpl: async (ip) => {
+      if (ip === "192.168.1.100") {
+        return {
+          deviceId: "phone-1",
+          deviceName: "Online Phone",
+          port: 8765,
+          engineReady: true,
+          activeStreams: 0,
+          latencyMs: 5
+        };
+      }
+      throw new Error("timeout");
+    }
+  });
+  assert.equal(res.selected?.deviceId, "phone-1");
+  assert.equal(res.selected?.lastIp, "192.168.1.100");
+  assert.ok(
+    res.diagnostics.layer2Scanned < 20,
+    `Expected Layer 2 to stop early after finding ready phone, scanned ${res.diagnostics.layer2Scanned}`
+  );
+});

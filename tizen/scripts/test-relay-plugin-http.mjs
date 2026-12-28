@@ -105,3 +105,49 @@ test("plugin-http.cjs added relay discovery routes remain strict ES5 for Node 4.
   assert.equal(/\?\./.test(block), false, "No optional chaining allowed in ES5 Node 4 block");
   assert.equal(/`/.test(block), false, "No template literals allowed in ES5 Node 4 block");
 });
+
+test("plugin-http.cjs /relay-discover tolerates failing UDP targets without aborting discovery", async () => {
+  const udpResponder = dgram.createSocket("udp4");
+  await new Promise((resolve) => udpResponder.bind(0, "127.0.0.1", resolve));
+  const udpPort = udpResponder.address().port;
+
+  udpResponder.on("message", (msg, rinfo) => {
+    if (msg.toString("utf8").trim() === "NUVIO_DISCOVER_V2") {
+      const reply = Buffer.from(
+        JSON.stringify({
+          type: "nuvio-relay",
+          deviceId: "udp-phone-resilient",
+          deviceName: "Resilient Phone",
+          port: 8765,
+          protocolVersion: 1,
+          apiRevision: 2,
+          engineReady: true
+        }),
+        "utf8"
+      );
+      udpResponder.send(reply, rinfo.port, rinfo.address);
+    }
+  });
+
+  const server = createPluginHttpServer({ port: 0 });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    const disc = await httpJson(`${baseUrl}/relay-discover`, {
+      method: "POST",
+      body: {
+        timeoutMs: 450,
+        port: udpPort,
+        targets: ["240.0.0.1", "255.255.255.255", "127.0.0.1"]
+      }
+    });
+    assert.equal(disc.status, 200);
+    assert.equal(disc.json.returnValue, true);
+    assert.equal(disc.json.devices.length, 1);
+    assert.equal(disc.json.devices[0].deviceId, "udp-phone-resilient");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await new Promise((resolve) => udpResponder.close(resolve));
+  }
+});

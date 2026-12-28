@@ -196,7 +196,19 @@ class RelayGatewayServer(
     @Volatile
     private var lastLanSpeedBps: Long = 0L
 
+    private data class ActiveStreamHandle(
+        val infoHash: String,
+        val tvId: String,
+        val sessionId: String,
+        val clientSocket: Socket,
+        val workerThread: Thread,
+        val cancelled: AtomicBoolean = AtomicBoolean(false),
+        @Volatile var upstreamConn: HttpURLConnection? = null,
+        @Volatile var upstreamStream: InputStream? = null
+    )
+
     private val activeSockets: MutableSet<Socket> = Collections.newSetFromMap(ConcurrentHashMap())
+    private val activeStreamHandles: MutableSet<ActiveStreamHandle> = Collections.newSetFromMap(ConcurrentHashMap())
     private val activePreloads = ConcurrentHashMap<String, HttpURLConnection>()
     private val probeCacheByHash = ConcurrentHashMap<String, AudioProbeResult>()
     val rangeTelemetry = RangeTelemetryTracker()
@@ -230,33 +242,37 @@ class RelayGatewayServer(
     fun start() {
         if (!running.compareAndSet(false, true)) return
         lastActivityMs.set(System.currentTimeMillis())
+        val controlThreads = maxControlThreads.coerceAtLeast(1)
         executor = ThreadPoolExecutor(
-            minOf(8, maxControlThreads.coerceAtLeast(1)),
-            maxControlThreads.coerceAtLeast(1),
+            controlThreads,
+            controlThreads,
             60L,
             TimeUnit.SECONDS,
             ArrayBlockingQueue(maxControlQueue.coerceAtLeast(1)),
             namedDaemonFactory("NuvioGatewayWorker"),
             ThreadPoolExecutor.AbortPolicy()
-        )
+        ).apply { allowCoreThreadTimeOut(true) }
+
+        val streamThreads = maxStreamThreads.coerceAtLeast(1)
         streamExecutor = ThreadPoolExecutor(
-            minOf(2, maxStreamThreads.coerceAtLeast(1)),
-            maxStreamThreads.coerceAtLeast(1),
+            streamThreads,
+            streamThreads,
             60L,
             TimeUnit.SECONDS,
             ArrayBlockingQueue(maxStreamQueue.coerceAtLeast(1)),
             namedDaemonFactory("NuvioStreamWorker"),
             ThreadPoolExecutor.AbortPolicy()
-        )
+        ).apply { allowCoreThreadTimeOut(true) }
+
         preloadExecutor = ThreadPoolExecutor(
-            1,
+            3,
             3,
             30L,
             TimeUnit.SECONDS,
             ArrayBlockingQueue(8),
             namedDaemonFactory("NuvioPreloadWorker"),
             ThreadPoolExecutor.DiscardOldestPolicy()
-        )
+        ).apply { allowCoreThreadTimeOut(true) }
         val socket = ServerSocket().apply {
             reuseAddress = true
             bind(java.net.InetSocketAddress(bindAddress, port), 64)
@@ -272,6 +288,11 @@ class RelayGatewayServer(
     fun stop() {
         if (!running.compareAndSet(true, false)) return
         cancelAllPreloads()
+        val streamHandlesSnapshot = activeStreamHandles.toList()
+        activeStreamHandles.clear()
+        for (handle in streamHandlesSnapshot) {
+            teardownStreamHandleAsync(handle)
+        }
         try {
             serverSocket?.close()
         } catch (_: Exception) {
@@ -295,12 +316,58 @@ class RelayGatewayServer(
         diagnosticsProvider.log("I", TAG, "Gateway server stopped")
     }
 
-    private fun cancelPreload(hash: String) {
-        val conn = activePreloads.remove(hash.lowercase(Locale.US).trim()) ?: return
+    private fun teardownStreamHandleAsync(handle: ActiveStreamHandle) {
+        handle.cancelled.set(true)
         try {
-            conn.disconnect()
+            handle.clientSocket.close()
         } catch (_: Exception) {
         }
+        try {
+            handle.workerThread.interrupt()
+        } catch (_: Exception) {
+        }
+        val stream = handle.upstreamStream
+        val conn = handle.upstreamConn
+        if (stream != null || conn != null) {
+            // HttpURLConnection.disconnect() acquires the same monitor as blocked read(),
+            // so run upstream disconnect off the caller thread to never stall /torrents/drop.
+            disconnectAsync(stream, conn)
+        }
+    }
+
+    private fun disconnectAsync(stream: InputStream?, conn: HttpURLConnection?) {
+        Thread({
+            try {
+                stream?.close()
+            } catch (_: Exception) {
+            }
+            try {
+                conn?.disconnect()
+            } catch (_: Exception) {
+            }
+        }, "NuvioUpstreamClose").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun closeActiveStreams(hash: String, tvId: String? = null, sessionId: String? = null): Int {
+        val normHash = hash.lowercase(Locale.US).trim()
+        var closed = 0
+        for (handle in activeStreamHandles.toList()) {
+            if (handle.infoHash != normHash) continue
+            if (tvId != null && handle.tvId != tvId) continue
+            if (sessionId != null && handle.sessionId != sessionId) continue
+            activeStreamHandles.remove(handle)
+            closed++
+            teardownStreamHandleAsync(handle)
+        }
+        return closed
+    }
+
+    private fun cancelPreload(hash: String) {
+        val conn = activePreloads.remove(hash.lowercase(Locale.US).trim()) ?: return
+        disconnectAsync(null, conn)
     }
 
     private fun cancelStalePreloadsExcept(keepHash: String) {
@@ -449,7 +516,7 @@ class RelayGatewayServer(
                     val transferred = try {
                         sPool.execute {
                             try {
-                                handleStream(method == "HEAD", path, headers, output, rawOut)
+                                handleStream(socket, method == "HEAD", path, headers, output, rawOut)
                             } catch (_: SocketException) {
                             } catch (e: Exception) {
                                 diagnosticsProvider.log("W", TAG, "Stream error from $remoteIp: ${e.message}")
@@ -472,7 +539,7 @@ class RelayGatewayServer(
                     }
                     return
                 }
-                handleStream(method == "HEAD", path, headers, output, rawOut)
+                handleStream(socket, method == "HEAD", path, headers, output, rawOut)
                 return
             }
 
@@ -512,7 +579,7 @@ class RelayGatewayServer(
                 ByteArray(0)
             }
 
-            routeRequest(method, path, query, headers, bodyBytes, remoteIp, output, rawOut)
+            routeRequest(socket, method, path, query, headers, bodyBytes, remoteIp, output, rawOut)
         } catch (_: SocketException) {
             // Client closed connection (common during seeking)
         } catch (e: Exception) {
@@ -529,6 +596,7 @@ class RelayGatewayServer(
     }
 
     private fun routeRequest(
+        clientSocket: Socket,
         method: String,
         path: String,
         query: Map<String, String>,
@@ -540,7 +608,7 @@ class RelayGatewayServer(
     ) {
         // Stream route fallback (if streamExecutor was null)
         if (path.startsWith("/stream/") && (method == "GET" || method == "HEAD")) {
-            handleStream(method == "HEAD", path, headers, output, rawOutput)
+            handleStream(clientSocket, method == "HEAD", path, headers, output, rawOutput)
             return
         }
 
@@ -622,7 +690,7 @@ class RelayGatewayServer(
             }
 
             method == "GET" && path == "/api/v1/torrents/stat" -> {
-                val hash = query["hash"]?.lowercase()?.trim().orEmpty()
+                val hash = query["hash"]?.lowercase(Locale.US)?.trim().orEmpty()
                 if (hash.isBlank()) {
                     sendJson(output, 400, "Bad Request", jsonError("Missing hash parameter"))
                     return
@@ -638,7 +706,7 @@ class RelayGatewayServer(
 
             method == "POST" && path == "/api/v1/torrents/drop" -> {
                 val json = parseJsonBody(bodyBytes)
-                val hash = json.optString("hash", "").lowercase().trim()
+                val hash = json.optString("hash", "").lowercase(Locale.US).trim()
                 val sessionId = json.optString("sessionId", "").trim().ifEmpty { null }
                 val force = json.optBoolean("force", false)
                 if (hash.isBlank()) {
@@ -649,6 +717,11 @@ class RelayGatewayServer(
                     securityManager.streamTokens.invalidateByHash(hash)
                 } else {
                     securityManager.streamTokens.invalidateBySession(pairedDevice.tvId, hash, sessionId)
+                }
+                val closedStreams = if (force) {
+                    closeActiveStreams(hash)
+                } else {
+                    closeActiveStreams(hash, tvId = pairedDevice.tvId, sessionId = sessionId)
                 }
                 val hasRemaining = !force && securityManager.streamTokens.hasActiveTokensForHash(hash)
                 var dropped = false
@@ -663,7 +736,7 @@ class RelayGatewayServer(
                 diagnosticsProvider.log(
                     "I",
                     TAG,
-                    "Drop request hash=$hash tv=${pairedDevice.tvId} session=${sessionId ?: "-"} (engineDropped=$dropped, remaining=$remainingSessions, tokensInvalidated=$invalidated)"
+                    "Drop request hash=$hash tv=${pairedDevice.tvId} session=${sessionId ?: "-"} (engineDropped=$dropped, closedStreams=$closedStreams, remaining=$remainingSessions, tokensInvalidated=$invalidated)"
                 )
                 sendJson(
                     output,
@@ -673,6 +746,7 @@ class RelayGatewayServer(
                         put("ok", if (hasRemaining) true else dropped)
                         put("hash", hash)
                         put("engineDropped", dropped)
+                        put("closedStreams", closedStreams)
                         put("remainingSessions", remainingSessions)
                         put("invalidatedTokens", invalidated)
                     }
@@ -824,7 +898,7 @@ class RelayGatewayServer(
             return
         }
         val json = parseJsonBody(bodyBytes)
-        val rawHash = json.optString("infoHash", "").lowercase().trim()
+        val rawHash = json.optString("infoHash", "").lowercase(Locale.US).trim()
         val magnetUri = json.optString("magnetUri", "").trim()
         val trackersArr = json.optJSONArray("trackers")
         val requestedFileIdx = if (json.has("fileIdx") && !json.isNull("fileIdx")) json.optInt("fileIdx", -1) else -1
@@ -986,7 +1060,7 @@ class RelayGatewayServer(
     }
 
     private fun handleMediaProbe(query: Map<String, String>, output: OutputStream) {
-        val hash = query["hash"]?.lowercase()?.trim().orEmpty()
+        val hash = query["hash"]?.lowercase(Locale.US)?.trim().orEmpty()
         val rawIndex = query["index"]?.toIntOrNull() ?: 0
         if (hash.isBlank()) {
             sendJson(output, 400, "Bad Request", jsonError("Missing hash parameter"))
@@ -1079,6 +1153,7 @@ class RelayGatewayServer(
     }
 
     private fun handleStream(
+        clientSocket: Socket,
         isHead: Boolean,
         path: String,
         reqHeaders: Map<String, String>,
@@ -1092,7 +1167,7 @@ class RelayGatewayServer(
             return
         }
         val streamToken = segments[0]
-        val infoHash = segments[1].lowercase().trim()
+        val infoHash = segments[1].lowercase(Locale.US).trim()
         val fileIdx = segments[2].toIntOrNull()
         val rawFileName = try {
             URLDecoder.decode(segments[3], "UTF-8")
@@ -1115,6 +1190,14 @@ class RelayGatewayServer(
         val rangeHeader = reqHeaders["range"]
         rangeTelemetry.recordRangeRequest(infoHash, rangeHeader)
 
+        val streamHandle = ActiveStreamHandle(
+            infoHash = infoHash,
+            tvId = tokenEntry.tvId,
+            sessionId = tokenEntry.sessionId,
+            clientSocket = clientSocket,
+            workerThread = Thread.currentThread()
+        )
+        activeStreamHandles.add(streamHandle)
         activeStreams.incrementAndGet()
         onStreamActivity()
         touchActivity()
@@ -1122,6 +1205,7 @@ class RelayGatewayServer(
         val reqStartMs = System.currentTimeMillis()
         var conn: HttpURLConnection? = null
         var abortedEarly = false
+        var headersSent = false
         try {
             conn = (URL(upstreamUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = if (isHead) "HEAD" else "GET"
@@ -1135,6 +1219,7 @@ class RelayGatewayServer(
                     setRequestProperty("Range", rangeHeader)
                 }
             }
+            streamHandle.upstreamConn = conn
 
             val code = conn.responseCode
             val statusMessage = conn.responseMessage ?: when (code) {
@@ -1168,17 +1253,19 @@ class RelayGatewayServer(
                 .append("Connection: close\r\n\r\n")
             output.write(respHeaders.toString().toByteArray(StandardCharsets.ISO_8859_1))
             output.flush()
+            headersSent = true
 
             if (!isHead && code in 200..299) {
                 val upstreamStream = conn.inputStream
+                streamHandle.upstreamStream = upstreamStream
                 val buf = ByteArray(64 * 1024)
                 var lastTouch = System.currentTimeMillis()
                 var recordedFirstByte = false
-                while (running.get()) {
+                while (running.get() && !streamHandle.cancelled.get()) {
                     val readStartNs = System.nanoTime()
                     val read = upstreamStream.read(buf)
                     val upstreamWaitMs = (System.nanoTime() - readStartNs) / 1_000_000.0
-                    if (read <= 0) break
+                    if (read <= 0 || streamHandle.cancelled.get()) break
                     if (!recordedFirstByte) {
                         recordedFirstByte = true
                         rangeTelemetry.recordTtfb(System.currentTimeMillis() - reqStartMs)
@@ -1202,13 +1289,28 @@ class RelayGatewayServer(
                 }
                 rawOutput.flush()
             }
-        } catch (_: SocketException) {
-            // TV closed stream (seek / pause / stop) — normal
+        } catch (e: SocketException) {
+            // TV closed stream (seek / pause / stop) — normal after headers,
+            // but before headers this also catches upstream ConnectException.
             abortedEarly = true
+            if (!headersSent && !clientSocket.isClosed) {
+                diagnosticsProvider.log("W", TAG, "Stream upstream socket error before headers: ${e.message}")
+                try {
+                    sendJson(output, 502, "Bad Gateway", jsonError("Upstream stream unavailable"))
+                } catch (_: Exception) {
+                }
+            }
         } catch (e: IOException) {
             abortedEarly = true
             diagnosticsProvider.log("W", TAG, "Stream proxy IO error: ${e.message}")
+            if (!headersSent && !clientSocket.isClosed) {
+                try {
+                    sendJson(output, 502, "Bad Gateway", jsonError("Upstream stream unavailable"))
+                } catch (_: Exception) {
+                }
+            }
         } finally {
+            activeStreamHandles.remove(streamHandle)
             if (abortedEarly) {
                 rangeTelemetry.recordAbortedStream()
             }
@@ -1499,7 +1601,7 @@ class RelayGatewayServer(
 
     private fun extractInfoHashFromMagnet(magnet: String): String {
         val match = Regex("(?i)xt=urn:btih:([a-f0-9]{40}|[a-z2-7]{32})").find(magnet)
-        return match?.groupValues?.get(1)?.lowercase().orEmpty()
+        return match?.groupValues?.get(1)?.lowercase(Locale.US).orEmpty()
     }
 
     private fun resolveVideoContentType(fileName: String, upstreamContentType: String?): String {
@@ -1524,8 +1626,8 @@ class RelayGatewayServer(
         const val DEFAULT_METADATA_WAIT_TIMEOUT_MS = 12_000L
         const val DEFAULT_MAX_CONTROL_THREADS = 32
         const val DEFAULT_MAX_CONTROL_QUEUE = 64
-        const val DEFAULT_MAX_STREAM_THREADS = 8
-        const val DEFAULT_MAX_STREAM_QUEUE = 8
+        const val DEFAULT_MAX_STREAM_THREADS = 16
+        const val DEFAULT_MAX_STREAM_QUEUE = 16
         private const val SOCKET_TIMEOUT_MS = 30_000
         private const val STREAM_SOCKET_TIMEOUT_MS = 120_000
         private const val STREAM_UPSTREAM_READ_TIMEOUT_MS = 90_000

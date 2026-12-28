@@ -25,6 +25,7 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.SocketException
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicBoolean
 
 class DiscoveryBroadcaster(
     private val context: Context?,
@@ -37,6 +38,7 @@ class DiscoveryBroadcaster(
     private val thermalStatusProvider: () -> String = { "OK" }
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val active = AtomicBoolean(false)
     private var nsdManager: NsdManager? = null
     private var registrationListener: NsdManager.RegistrationListener? = null
     private var responderJob: Job? = null
@@ -45,7 +47,13 @@ class DiscoveryBroadcaster(
 
     fun start() {
         stop()
+        active.set(true)
         val cfg = configProvider()
+        // Hold MulticastLock on all API levels while UDP v2 discovery is active:
+        // Android 13+ NsdManager only unblocks mDNS for itself, while OEM Wi-Fi firmware
+        // (MediaTek/Infinix/Xiaomi) still drops broadcast/multicast UDP probes on port 8766
+        // unless MulticastLock is held.
+        acquireMulticastLock()
         if (cfg.enableMdnsDiscovery && context != null) {
             startNsd(cfg)
         }
@@ -54,6 +62,7 @@ class DiscoveryBroadcaster(
     }
 
     fun updateDeviceName() {
+        if (!active.get()) return
         val cfg = configProvider()
         stopNsd()
         if (cfg.enableMdnsDiscovery && context != null) {
@@ -81,6 +90,7 @@ class DiscoveryBroadcaster(
                 }
 
                 repeat(2) { burst ->
+                    if (!active.get()) return@launch
                     for (addr in targets) {
                         try {
                             socket.send(DatagramPacket(payload, payload.size, addr, udpPort))
@@ -100,6 +110,7 @@ class DiscoveryBroadcaster(
     }
 
     fun stop() {
+        active.set(false)
         responderJob?.cancel()
         responderJob = null
         try {
@@ -115,6 +126,20 @@ class DiscoveryBroadcaster(
         } catch (_: Exception) {
         }
         multicastLock = null
+    }
+
+    private fun acquireMulticastLock() {
+        val ctx = context ?: return
+        try {
+            if (multicastLock?.isHeld != true) {
+                val wifi = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                multicastLock = wifi?.createMulticastLock("NuvioRelayDiscoveryLock")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
+        } catch (_: Exception) {
+        }
     }
 
     private fun buildBeaconPayload(): ByteArray {
@@ -134,20 +159,7 @@ class DiscoveryBroadcaster(
 
     private fun startNsd(cfg: RelayConfig) {
         val ctx = context ?: return
-        // On Android 13+ (API 33+), NsdManager handles foreground multicast automatically;
-        // avoid holding a permanent MulticastLock to save battery.
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-            try {
-                if (multicastLock?.isHeld != true) {
-                    val wifi = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-                    multicastLock = wifi?.createMulticastLock("NuvioRelayNsdLock")?.apply {
-                        setReferenceCounted(false)
-                        acquire()
-                    }
-                }
-            } catch (_: Exception) {
-            }
-        }
+        acquireMulticastLock()
 
         try {
             val manager = ctx.getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return
@@ -199,16 +211,21 @@ class DiscoveryBroadcaster(
 
     private fun startUdpResponder() {
         responderJob = scope.launch {
+            if (!active.get()) return@launch
             var socket: DatagramSocket? = null
             try {
                 socket = DatagramSocket(null).apply {
                     reuseAddress = true
                     bind(InetSocketAddress(udpPort))
                 }
+                if (!active.get() || !isActive) {
+                    socket.close()
+                    return@launch
+                }
                 responderSocket = socket
                 val recvBuf = ByteArray(1024)
                 diagnostics.info(TAG, "UDP discovery v2 responder listening on port $udpPort")
-                while (isActive && !socket.isClosed) {
+                while (isActive && active.get() && !socket.isClosed) {
                     val packet = DatagramPacket(recvBuf, recvBuf.size)
                     try {
                         socket.receive(packet)
@@ -230,7 +247,9 @@ class DiscoveryBroadcaster(
                     }
                 }
             } catch (e: Exception) {
-                diagnostics.warn(TAG, "UDP responder stopped: ${e.message}")
+                if (active.get()) {
+                    diagnostics.warn(TAG, "UDP responder stopped: ${e.message}")
+                }
             } finally {
                 try {
                     socket?.close()

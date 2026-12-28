@@ -14,6 +14,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 data class NetworkState(
     val isWifiOrEthernet: Boolean = false,
@@ -41,32 +43,72 @@ class NetworkGuard(context: Context) {
         null
     }
 
-    private val _state = MutableStateFlow(readCurrentState())
-    val state: StateFlow<NetworkState> = _state.asStateFlow()
+    private val trackedLanNetworks = ConcurrentHashMap<Network, NetworkCapabilities>()
 
-    private var registered = false
+    private var wifiRegistered = false
+    private var ethernetRegistered = false
     private var defaultRegistered = false
+
+    @Volatile
+    private var defaultNetwork: Network? = null
 
     @Volatile
     private var defaultNetworkCaps: NetworkCapabilities? = null
 
-    private val callback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) { refresh() }
-        override fun onLost(network: Network) { refresh() }
-        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) { refresh() }
-        override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) { refresh() }
+    private val _state = MutableStateFlow(readCurrentState())
+    val state: StateFlow<NetworkState> = _state.asStateFlow()
+
+    private val wifiCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            safeGetCaps(network)?.let { trackedLanNetworks[network] = it }
+            refresh()
+        }
+        override fun onLost(network: Network) {
+            trackedLanNetworks.remove(network)
+            refresh()
+        }
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            trackedLanNetworks[network] = caps
+            refresh()
+        }
+        override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) {
+            refresh()
+        }
+    }
+
+    private val ethernetCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            safeGetCaps(network)?.let { trackedLanNetworks[network] = it }
+            refresh()
+        }
+        override fun onLost(network: Network) {
+            trackedLanNetworks.remove(network)
+            refresh()
+        }
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            trackedLanNetworks[network] = caps
+            refresh()
+        }
+        override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) {
+            refresh()
+        }
     }
 
     private val defaultCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
+            defaultNetwork = network
             defaultNetworkCaps = safeGetCaps(network)
             refresh()
         }
         override fun onLost(network: Network) {
-            defaultNetworkCaps = null
+            if (defaultNetwork == network) {
+                defaultNetwork = null
+                defaultNetworkCaps = null
+            }
             refresh()
         }
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            defaultNetwork = network
             defaultNetworkCaps = caps
             refresh()
         }
@@ -86,36 +128,46 @@ class NetworkGuard(context: Context) {
                 // Fallback to polling via activeNetwork
             }
         }
-        if (!registered) {
+        // Register Wi-Fi and Ethernet separately: a single NetworkRequest with BOTH
+        // addTransportType(WIFI) and addTransportType(ETHERNET) requires both simultaneously
+        // (logical AND) and never fires on real Android devices.
+        if (!wifiRegistered) {
             try {
-                val request = NetworkRequest.Builder()
+                val wifiReq = NetworkRequest.Builder()
                     .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .build()
+                connectivityManager.registerNetworkCallback(wifiReq, wifiCallback)
+                wifiRegistered = true
+            } catch (_: Exception) {
+            }
+        }
+        if (!ethernetRegistered) {
+            try {
+                val ethReq = NetworkRequest.Builder()
                     .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
                     .build()
-                connectivityManager.registerNetworkCallback(request, callback)
-                registered = true
+                connectivityManager.registerNetworkCallback(ethReq, ethernetCallback)
+                ethernetRegistered = true
             } catch (_: Exception) {
-                try {
-                    val fallbackReq = NetworkRequest.Builder()
-                        .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                        .build()
-                    connectivityManager.registerNetworkCallback(fallbackReq, callback)
-                    registered = true
-                } catch (_: Exception) {
-                    // Fallback to polling
-                }
             }
         }
         refresh()
     }
 
     fun stopMonitoring() {
-        if (registered) {
+        if (wifiRegistered) {
             try {
-                connectivityManager.unregisterNetworkCallback(callback)
+                connectivityManager.unregisterNetworkCallback(wifiCallback)
             } catch (_: Exception) {
             }
-            registered = false
+            wifiRegistered = false
+        }
+        if (ethernetRegistered) {
+            try {
+                connectivityManager.unregisterNetworkCallback(ethernetCallback)
+            } catch (_: Exception) {
+            }
+            ethernetRegistered = false
         }
         if (defaultRegistered) {
             try {
@@ -124,6 +176,8 @@ class NetworkGuard(context: Context) {
             }
             defaultRegistered = false
         }
+        trackedLanNetworks.clear()
+        defaultNetwork = null
         defaultNetworkCaps = null
     }
 
@@ -160,7 +214,15 @@ class NetworkGuard(context: Context) {
         } catch (_: Exception) {
             null
         }
-        val activeCaps = defaultNetworkCaps ?: safeGetCaps(activeNetwork)
+        // Always prefer live capabilities for the current activeNetwork so switching
+        // from cellular to Wi-Fi never blocks server startup with stale cached cellular caps.
+        val liveActiveCaps = safeGetCaps(activeNetwork)
+        val cachedDefaultCaps = if (activeNetwork != null && activeNetwork == defaultNetwork) {
+            defaultNetworkCaps
+        } else {
+            null
+        }
+        val activeCaps = liveActiveCaps ?: cachedDefaultCaps
         val isDefaultWifiOrEth = activeCaps != null && (
             activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
                 activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
@@ -171,6 +233,7 @@ class NetworkGuard(context: Context) {
 
         val networksToInspect = LinkedHashSet<Network>()
         if (activeNetwork != null) networksToInspect.add(activeNetwork)
+        networksToInspect.addAll(trackedLanNetworks.keys)
         networksToInspect.addAll(allNetworks)
 
         var isWifiOrEth = isDefaultWifiOrEth
@@ -182,7 +245,7 @@ class NetworkGuard(context: Context) {
         val preferredWifiIps = mutableListOf<CandidateIpv4>()
 
         for (network in networksToInspect) {
-            val caps = safeGetCaps(network) ?: continue
+            val caps = safeGetCaps(network) ?: trackedLanNetworks[network] ?: continue
             isConnected = true
             if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
                 isVpnActive = true
@@ -203,7 +266,7 @@ class NetworkGuard(context: Context) {
                 } catch (_: Exception) {
                     null
                 }
-                val ifaceName = lp?.interfaceName?.lowercase().orEmpty()
+                val ifaceName = lp?.interfaceName?.lowercase(Locale.US).orEmpty()
                 if (!isExcludedInterface(ifaceName)) {
                     val prio = interfacePriority(ifaceName)
                     lp?.linkAddresses?.forEach { la ->
@@ -281,12 +344,12 @@ class NetworkGuard(context: Context) {
         )
 
         fun isExcludedInterface(rawName: String): Boolean {
-            val name = rawName.lowercase()
+            val name = rawName.lowercase(Locale.US)
             return EXCLUDED_INTERFACE_PREFIXES.any { name.startsWith(it) }
         }
 
         private fun interfacePriority(rawName: String): Int {
-            val name = rawName.lowercase()
+            val name = rawName.lowercase(Locale.US)
             return when {
                 name.startsWith("wlan") -> 0
                 name.startsWith("eth") -> 1
@@ -323,7 +386,7 @@ class NetworkGuard(context: Context) {
                 val interfaces = NetworkInterface.getNetworkInterfaces() ?: return emptyList()
                 for (iface in interfaces) {
                     if (!iface.isUp || iface.isLoopback || iface.isVirtual) continue
-                    val name = iface.name.lowercase()
+                    val name = iface.name.lowercase(Locale.US)
                     if (isExcludedInterface(name)) continue
                     val prio = interfacePriority(name)
                     for (ifAddr in iface.interfaceAddresses) {

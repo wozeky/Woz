@@ -1481,6 +1481,7 @@ function createPluginHttpServer(options) {
         var finished = false;
         var udpSocket = null;
         var timer = null;
+        var burstTimer = null;
 
         function computeBroadcast(ipVal, maskVal) {
           var ipP = String(ipVal || "").split(".");
@@ -1499,6 +1500,10 @@ function createPluginHttpServer(options) {
         function finishDiscover(errMsg) {
           if (finished) return;
           finished = true;
+          if (burstTimer) {
+            clearTimeout(burstTimer);
+            burstTimer = null;
+          }
           if (timer) {
             clearTimeout(timer);
             timer = null;
@@ -1550,6 +1555,7 @@ function createPluginHttpServer(options) {
             });
           });
           udpSocket.bind(0, function () {
+            if (finished || !udpSocket) return;
             try {
               udpSocket.setBroadcast(true);
             } catch (_) {}
@@ -1577,10 +1583,22 @@ function createPluginHttpServer(options) {
               }
             }
             var targetKeys = Object.keys(targets);
-            for (var ki = 0; ki < targetKeys.length; ki += 1) {
-              try {
-                udpSocket.send(probeMsg, 0, probeMsg.length, udpPort, targetKeys[ki]);
-              } catch (_) {}
+            function sendProbeBurst() {
+              if (finished || !udpSocket) return;
+              for (var ki = 0; ki < targetKeys.length; ki += 1) {
+                try {
+                  // Pass a callback so per-target EACCES/ENETUNREACH does not emit
+                  // a fatal socket 'error' event that aborts discovery prematurely.
+                  udpSocket.send(probeMsg, 0, probeMsg.length, udpPort, targetKeys[ki], function () {});
+                } catch (_) {}
+              }
+            }
+            sendProbeBurst();
+            if (timeoutMs >= 400) {
+              burstTimer = setTimeout(function () {
+                burstTimer = null;
+                sendProbeBurst();
+              }, 220);
             }
           });
           timer = setTimeout(function () {

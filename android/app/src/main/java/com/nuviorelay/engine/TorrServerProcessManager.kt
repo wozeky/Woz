@@ -1,6 +1,7 @@
 package com.nuviorelay.engine
 
 import android.content.Context
+import android.os.Looper
 import com.nuviorelay.core.DiagnosticsCollector
 import com.nuviorelay.core.EngineProfileMapper
 import com.nuviorelay.core.RelayConfig
@@ -17,6 +18,7 @@ import kotlinx.coroutines.launch
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
+import java.util.ArrayDeque
 import kotlin.math.pow
 
 class TorrServerProcessManager(
@@ -27,6 +29,8 @@ class TorrServerProcessManager(
     private val resolvedSettingsProvider: (RelayConfig) -> com.nuviorelay.core.ResolvedEngineSettings = { it.resolve() }
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val recentOutputLock = Any()
+    private val recentOutputLines = ArrayDeque<String>(RECENT_OUTPUT_LIMIT + 2)
 
     @Volatile
     private var process: Process? = null
@@ -65,8 +69,8 @@ class TorrServerProcessManager(
 
     val monitorClient: TorrServerClient = TorrServerClient(
         baseUrlProvider = { "http://127.0.0.1:${configProvider().enginePort}" },
-        connectTimeoutMs = 2_000,
-        readTimeoutMs = 3_000
+        connectTimeoutMs = 4_000,
+        readTimeoutMs = 6_000
     )
 
     fun start(): Boolean {
@@ -91,11 +95,14 @@ class TorrServerProcessManager(
         healthySinceMs = 0L
         _ready.value = false
         diagnostics.updateMetrics { it.copy(engineReady = false) }
-        try {
-            client.shutdown()
-        } catch (_: Exception) {
+        val onMainThread = isMainThread()
+        if (!onMainThread) {
+            try {
+                client.shutdown()
+            } catch (_: Exception) {
+            }
         }
-        destroyProcess()
+        destroyProcess(allowBlockingWait = !onMainThread)
         diagnostics.info(TAG, "TorrServer stopped")
     }
 
@@ -230,6 +237,9 @@ class TorrServerProcessManager(
 
         dataDir.mkdirs()
         cacheDir.mkdirs()
+        synchronized(recentOutputLock) {
+            recentOutputLines.clear()
+        }
 
         return try {
             diagnostics.info(TAG, "Starting TorrServer on 127.0.0.1:${config.enginePort}")
@@ -243,17 +253,37 @@ class TorrServerProcessManager(
             process = proc
             pipeOutput(proc)
 
+            var failureReason: String? = null
             val deadline = System.currentTimeMillis() + START_TIMEOUT_MS
             while (System.currentTimeMillis() < deadline && !stopping) {
                 if (!proc.isAlive) {
+                    // Allow output reader a brief moment to capture the final stderr line
+                    try {
+                        Thread.sleep(120L)
+                    } catch (_: InterruptedException) {
+                    }
                     val exit = try { proc.exitValue() } catch (_: Exception) { -1 }
-                    diagnostics.error(TAG, "TorrServer exited prematurely with code $exit")
+                    val tail = lastOutputLine()
+                    val msg = if (tail != null) {
+                        "TorrServer exited (code $exit): $tail"
+                    } else {
+                        "TorrServer exited prematurely with code $exit"
+                    }
+                    diagnostics.error(TAG, msg)
+                    failureReason = msg
                     break
                 }
                 if (client.echo()) {
                     if (!proc.isAlive) {
                         val exit = try { proc.exitValue() } catch (_: Exception) { -1 }
-                        diagnostics.error(TAG, "TorrServer responded to echo but child exited with code $exit")
+                        val tail = lastOutputLine()
+                        val msg = if (tail != null) {
+                            "TorrServer child exited (code $exit): $tail"
+                        } else {
+                            "TorrServer responded to echo but child exited with code $exit"
+                        }
+                        diagnostics.error(TAG, msg)
+                        failureReason = msg
                         break
                     }
                     _ready.value = true
@@ -267,7 +297,12 @@ class TorrServerProcessManager(
             }
             _ready.value = false
             healthySinceMs = 0L
-            diagnostics.updateMetrics { it.copy(engineReady = false, lastError = "TorrServer start timeout") }
+            if (stopping) {
+                diagnostics.updateMetrics { it.copy(engineReady = false) }
+            } else {
+                val finalErr = failureReason ?: "TorrServer start timeout (${START_TIMEOUT_MS / 1000L}s)"
+                diagnostics.updateMetrics { it.copy(engineReady = false, lastError = finalErr) }
+            }
             destroyProcess()
             false
         } catch (e: Exception) {
@@ -286,13 +321,32 @@ class TorrServerProcessManager(
                 BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
                     while (isActive) {
                         val line = reader.readLine() ?: break
-                        if (line.isNotBlank()) {
-                            diagnostics.info("TorrServer", line)
+                        val trimmed = line.trim()
+                        if (trimmed.isNotEmpty()) {
+                            synchronized(recentOutputLock) {
+                                while (recentOutputLines.size >= RECENT_OUTPUT_LIMIT) {
+                                    recentOutputLines.pollFirst()
+                                }
+                                recentOutputLines.addLast(trimmed)
+                            }
+                            diagnostics.info("TorrServer", trimmed)
                         }
                     }
                 }
             } catch (_: Exception) {
             }
+        }
+    }
+
+    private fun lastOutputLine(): String? = synchronized(recentOutputLock) {
+        recentOutputLines.peekLast()
+    }
+
+    private fun isMainThread(): Boolean {
+        return try {
+            Looper.getMainLooper()?.thread === Thread.currentThread()
+        } catch (_: Throwable) {
+            false
         }
     }
 
@@ -309,18 +363,13 @@ class TorrServerProcessManager(
 
                 var frozen = false
                 if (!dead && cycle % FREEZE_PROBE_EVERY_CYCLES == 0) {
-                    val echoOk = monitorClient.echo()
-                    val apiOk = echoOk && try {
-                        monitorClient.listTorrents()
-                        true
-                    } catch (_: Exception) {
-                        false
-                    }
+                    val echoOk = monitorClient.echo(timeoutMs = 4_000)
+                    val apiOk = echoOk && monitorClient.listTorrentsOrNull() != null
                     if (!echoOk || !apiOk) {
                         unresponsiveStreak++
                         diagnostics.warn(
                             TAG,
-                            "TorrServer responsiveness probe failed ($unresponsiveStreak/$MAX_UNRESPONSIVE_PROBES)"
+                            "TorrServer responsiveness probe failed ($unresponsiveStreak/$MAX_UNRESPONSIVE_PROBES, echo=$echoOk, api=$apiOk)"
                         )
                         if (unresponsiveStreak >= MAX_UNRESPONSIVE_PROBES) {
                             frozen = true
@@ -367,16 +416,18 @@ class TorrServerProcessManager(
         }
     }
 
-    private fun destroyProcess() {
+    private fun destroyProcess(allowBlockingWait: Boolean = true) {
         val proc = process
         process = null
         if (proc != null) {
             try {
                 proc.destroy()
-                var waited = 0L
-                while (proc.isAlive && waited < 1_500L) {
-                    Thread.sleep(100L)
-                    waited += 100L
+                if (allowBlockingWait) {
+                    var waited = 0L
+                    while (proc.isAlive && waited < 1_500L) {
+                        Thread.sleep(100L)
+                        waited += 100L
+                    }
                 }
                 if (proc.isAlive) {
                     proc.destroyForcibly()
@@ -389,10 +440,13 @@ class TorrServerProcessManager(
     companion object {
         private const val TAG = "EngineMgr"
         private const val BINARY_NAME = "libtorrserver.so"
-        private const val START_TIMEOUT_MS = 15_000L
+        // MatriX.152 runs a synchronous dnsResolve() probe before binding HTTP :8090,
+        // which can take >15s on slow LAN/DNS resolvers.
+        private const val START_TIMEOUT_MS = 40_000L
         private const val MAX_RESTARTS = 4
         private const val FREEZE_PROBE_EVERY_CYCLES = 5
-        private const val MAX_UNRESPONSIVE_PROBES = 3
+        private const val MAX_UNRESPONSIVE_PROBES = 5
         private const val RESTART_RESET_UPTIME_MS = 10L * 60L * 1000L
+        private const val RECENT_OUTPUT_LIMIT = 8
     }
 }

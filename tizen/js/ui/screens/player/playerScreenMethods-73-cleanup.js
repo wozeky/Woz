@@ -95,6 +95,7 @@ export function createPlayerScreenMethods73() {
         TrackingScrobbleService.cancel();
         this.unbindPlayerExitCleanup();
         UsenetResolver?.recordPlaybackStopped?.();
+        internals.RelaySelfHealer?.reset?.();
         this.releaseCurrentEngineFsStreamBestEffort("player-cleanup", {
           removeTorrent: true,
           deferRemoveMs: ENGINEFS_NAVIGATION_CLEANUP_GRACE_MS

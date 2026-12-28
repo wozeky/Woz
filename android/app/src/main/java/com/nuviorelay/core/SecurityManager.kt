@@ -144,7 +144,7 @@ enum class PairRequestStatus {
     REJECTED,
     EXPIRED;
 
-    fun wireName(): String = name.lowercase()
+    fun wireName(): String = name.lowercase(Locale.US)
 }
 
 data class PendingPairRequest(
@@ -188,7 +188,7 @@ class StreamTokenRegistry(
         sessionId: String = ""
     ): StreamTokenEntry {
         pruneExpired()
-        val normalizedHash = infoHash.lowercase().trim()
+        val normalizedHash = infoHash.lowercase(Locale.US).trim()
         val token = SecurityManager.generateUrlSafeToken(32, random)
         val now = clockMs()
         val entry = StreamTokenEntry(
@@ -223,7 +223,7 @@ class StreamTokenRegistry(
     }
 
     fun invalidateByHash(infoHash: String): Int {
-        val normalized = infoHash.lowercase().trim()
+        val normalized = infoHash.lowercase(Locale.US).trim()
         var removed = 0
         val iter = entries.entries.iterator()
         while (iter.hasNext()) {
@@ -237,7 +237,7 @@ class StreamTokenRegistry(
     }
 
     fun invalidateBySession(tvId: String, infoHash: String, sessionId: String? = null): Int {
-        val normalized = infoHash.lowercase().trim()
+        val normalized = infoHash.lowercase(Locale.US).trim()
         val safeSession = sessionId?.trim().orEmpty()
         var removed = 0
         val iter = entries.entries.iterator()
@@ -256,7 +256,7 @@ class StreamTokenRegistry(
 
     fun hasActiveTokensForHash(infoHash: String, excludingTvId: String? = null): Boolean {
         pruneExpired()
-        val normalized = infoHash.lowercase().trim()
+        val normalized = infoHash.lowercase(Locale.US).trim()
         return entries.values.any { entry ->
             entry.infoHash == normalized && (excludingTvId == null || entry.tvId != excludingTvId)
         }

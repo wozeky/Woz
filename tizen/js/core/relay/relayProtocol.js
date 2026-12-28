@@ -1,6 +1,34 @@
+import { Platform } from "../../platform/index.js";
+import { TizenPluginService } from "../../platform/tizen/tizenPluginService.js";
+
 export const DEFAULT_RELAY_PORT = 8765;
 const API_PREFIX = "/api/v1";
 const SPEEDTEST_DEFAULT_BYTES = 16777216;
+const DEFAULT_PLUGIN_SERVICE_URL = "http://127.0.0.1:2711";
+
+async function resolveLocalPluginServiceUrl(serviceUrl = DEFAULT_PLUGIN_SERVICE_URL, fetchImpl = null) {
+  const cleanBase = String(serviceUrl || DEFAULT_PLUGIN_SERVICE_URL).replace(/\/+$/, "");
+  if (typeof fetchImpl === "function" || cleanBase !== DEFAULT_PLUGIN_SERVICE_URL) {
+    return cleanBase;
+  }
+  try {
+    if (Platform.isTizen?.() && typeof TizenPluginService?.ensureStarted === "function") {
+      let timerId = 0;
+      const started = await Promise.race([
+        TizenPluginService.ensureStarted().catch(() => null),
+        new Promise((resolve) => {
+          timerId = setTimeout(() => resolve(null), 2500);
+        })
+      ]).finally(() => {
+        if (timerId) clearTimeout(timerId);
+      });
+      if (started?.status === "success" && started.baseUrl) {
+        return String(started.baseUrl).replace(/\/+$/, "");
+      }
+    }
+  } catch (_) {}
+  return cleanBase;
+}
 
 export function redactRelaySecret(value, secret = "") {
   let text = String(value ?? "");
@@ -367,7 +395,7 @@ export async function prepareTorrent(
     sessionId = "",
     preload = true
   } = {},
-  { timeoutMs = 30000, fetchImpl } = {}
+  { timeoutMs = 45000, fetchImpl } = {}
 ) {
   const baseUrl = getPhoneBaseUrl(phone);
   const token = String(phone?.token || "").trim();
@@ -630,13 +658,13 @@ export async function fetchPhoneDiagnostics(phone = {}, { timeoutMs = 5000, fetc
 }
 
 export async function discoverViaLocalUdpService({
-  serviceUrl = "http://127.0.0.1:2711",
+  serviceUrl = DEFAULT_PLUGIN_SERVICE_URL,
   timeoutMs = 1200,
   udpPort = 8766,
   targets = [],
   fetchImpl
 } = {}) {
-  const cleanBase = String(serviceUrl || "http://127.0.0.1:2711").replace(/\/+$/, "");
+  const cleanBase = await resolveLocalPluginServiceUrl(serviceUrl, fetchImpl);
   const boundedTimeout = Math.max(300, Math.min(2000, Number(timeoutMs) || 1200));
   const payload = await fetchWithTimeout(
     `${cleanBase}/relay-discover`,
@@ -658,8 +686,8 @@ export async function discoverViaLocalUdpService({
   return Array.isArray(payload?.devices) ? payload.devices : [];
 }
 
-export async function fetchLocalNetworkInfo({ serviceUrl = "http://127.0.0.1:2711", timeoutMs = 1000, fetchImpl } = {}) {
-  const cleanBase = String(serviceUrl || "http://127.0.0.1:2711").replace(/\/+$/, "");
+export async function fetchLocalNetworkInfo({ serviceUrl = DEFAULT_PLUGIN_SERVICE_URL, timeoutMs = 1000, fetchImpl } = {}) {
+  const cleanBase = await resolveLocalPluginServiceUrl(serviceUrl, fetchImpl);
   return fetchWithTimeout(
     `${cleanBase}/relay-network-info`,
     { method: "GET", cache: "no-cache" },

@@ -82,7 +82,6 @@ class RelayApp : Application() {
         } else {
             Resources.getSystem().configuration.locales[0]
         }
-        Locale.setDefault(locale)
         val cfg = Configuration(base.resources.configuration)
         cfg.setLocale(locale)
         return base.createConfigurationContext(cfg)

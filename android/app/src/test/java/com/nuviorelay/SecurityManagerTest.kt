@@ -239,4 +239,23 @@ class SecurityManagerTest {
         assertFalse(redacted.contains("tracker.example.org"))
         assertTrue(redacted.contains("[REDACTED]"))
     }
+
+    @Test
+    fun turkishLocaleWireNamesAndHashesStayAscii() {
+        val prev = java.util.Locale.getDefault()
+        java.util.Locale.setDefault(java.util.Locale.forLanguageTag("tr"))
+        try {
+            assertEquals("pending", PairRequestStatus.PENDING.wireName())
+            assertEquals("approved", PairRequestStatus.APPROVED.wireName())
+            assertEquals("rejected", PairRequestStatus.REJECTED.wireName())
+            assertEquals("expired", PairRequestStatus.EXPIRED.wireName())
+
+            val mgr = SecurityManager(InMemorySecretStorage())
+            val entry = mgr.streamTokens.mint("ABCDEF1234I", 1, "tv-tr", sessionId = "s-tr")
+            assertEquals("abcdef1234i", entry.infoHash)
+            assertNotNull(mgr.streamTokens.validateAndTouch(entry.token, "abcdef1234i", 1))
+        } finally {
+            java.util.Locale.setDefault(prev)
+        }
+    }
 }

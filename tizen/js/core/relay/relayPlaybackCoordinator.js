@@ -194,7 +194,19 @@ function buildRelayResolvedStream(stream, phone, prepared, infoHash, fallbackFil
     "video/x-matroska";
   const fileSizeBytes = Number(prepared?.fileSizeBytes ?? prepared?.size ?? stream.fileSizeBytes ?? 0) || 0;
   const audioProbe = prepared?.audioProbe || prepared?.mediaProbe || null;
-  const filename = String(prepared?.filename || prepared?.fileName || getHintFilename(stream) || "").trim();
+  const preparedFilename = String(prepared?.filename || prepared?.fileName || "").trim();
+  const originalFilename = String(
+    stream.behaviorHints?.filename || stream.raw?.behaviorHints?.filename || getHintFilename(stream) || ""
+  ).trim();
+  const isGenericPreparedFilename =
+    !preparedFilename ||
+    /^video\.[a-z0-9]{2,5}$/i.test(preparedFilename) ||
+    prepared?.metadataReady === false;
+  const hasHdrHint = (value) => /\b(hdr(?:10(?:\+|plus)?)?|dv|dovi|dolby[ ._-]?vision|hlg|2160p|4k)\b/i.test(String(value || ""));
+  const filename =
+    originalFilename && (isGenericPreparedFilename || (hasHdrHint(originalFilename) && !hasHdrHint(preparedFilename)))
+      ? originalFilename
+      : preparedFilename || originalFilename;
   const resolvedSessionId = String(prepared?.sessionId || sessionId || "").trim();
 
   const tizenP2p = {
@@ -473,9 +485,9 @@ export function createRelayPlaybackCoordinator() {
           perfStore.recordThermalEvent(activeSession.phone.deviceId);
         }
         // Lightweight background warm standby check + predictive pre-warm only on critical signals
-        void maybeCheckStandby({ store, pingPhone: pingImpl, fetchImpl }).then(() =>
-          maybePrewarmBackup(mapped, { prepareTorrent: prepareImpl, fetchImpl })
-        );
+        void maybeCheckStandby({ store, pingPhone: pingImpl, fetchImpl })
+          .then(() => maybePrewarmBackup(mapped, { prepareTorrent: prepareImpl, fetchImpl }))
+          .catch(() => null);
         return { ...mapped };
       } catch (_) {
         return null;
@@ -827,6 +839,96 @@ export function createRelayPlaybackCoordinator() {
           resumeSeconds: Math.max(0, Number(currentSeconds) || 0),
           fromDeviceName,
           toDeviceName: String(backupPhone.name || backupPhone.deviceId)
+        };
+      } catch (_) {
+        return { status: "unavailable" };
+      }
+    },
+
+    async checkActivePhoneHealth(streamCandidate = {}, deps = {}) {
+      const store = deps.store || RelaySettingsStore;
+      const settings = store.get();
+      const p2p = streamCandidate?.tizenP2p || streamCandidate?.raw?.tizenP2p || null;
+      const currentDeviceId = String(p2p?.relayDeviceId || activeSession?.phone?.deviceId || "").trim();
+      const currentPhone =
+        activeSession?.phone?.deviceId === currentDeviceId
+          ? activeSession.phone
+          : (settings.pairedPhones || []).find((entry) => entry.deviceId === currentDeviceId) || activeSession?.phone || null;
+      if (!currentPhone) {
+        return false;
+      }
+      return isPhoneHealthy(currentPhone, {
+        pingImpl: deps.pingPhone || pingPhone,
+        statusImpl: deps.getStatus || getStatus,
+        fetchImpl: deps.fetchImpl
+      });
+    },
+
+    async reconnectSamePhone(streamCandidate = {}, currentSeconds = 0, deps = {}) {
+      const store = deps.store || RelaySettingsStore;
+      const settings = store.get();
+      const p2p = streamCandidate?.tizenP2p || streamCandidate?.raw?.tizenP2p || null;
+      if (!p2p || p2p.baseUrlKind !== "nuvio-relay") {
+        return { status: "unavailable" };
+      }
+      const currentDeviceId = String(p2p.relayDeviceId || activeSession?.phone?.deviceId || "").trim();
+      const currentPhone =
+        activeSession?.phone?.deviceId === currentDeviceId
+          ? activeSession.phone
+          : (settings.pairedPhones || []).find((entry) => entry.deviceId === currentDeviceId) || activeSession?.phone || null;
+      if (!currentPhone) {
+        return { status: "unavailable" };
+      }
+      const healthy = await isPhoneHealthy(currentPhone, {
+        pingImpl: deps.pingPhone || pingPhone,
+        statusImpl: deps.getStatus || getStatus,
+        fetchImpl: deps.fetchImpl
+      });
+      if (!healthy) {
+        return { status: "unavailable", reason: "phone_unhealthy" };
+      }
+      const infoHash = normalizeInfoHash(p2p.infoHash || getInfoHash(streamCandidate));
+      const magnetUri = getMagnetUri(streamCandidate);
+      const fileIdx = Number.isFinite(Number(p2p.fileIdx)) ? Number(p2p.fileIdx) : -1;
+      if (!infoHash && !magnetUri) {
+        return { status: "unavailable" };
+      }
+      const prepareImpl = deps.prepareTorrent || prepareTorrent;
+      const sessionId = activeSession?.sessionId || p2p.sessionId || generateSessionId();
+      try {
+        const prepared = await prepareImpl(
+          currentPhone,
+          {
+            infoHash,
+            magnetUri,
+            trackers: getTrackers(streamCandidate, magnetUri),
+            fileIdx,
+            hintFilename: getHintFilename(streamCandidate),
+            sessionId,
+            title: String(streamCandidate.title || streamCandidate.name || "").trim(),
+            preload: true
+          },
+          { timeoutMs: 15000, fetchImpl: deps.fetchImpl }
+        );
+        const streamUrl = String(prepared?.streamUrl || prepared?.playbackUrl || "").trim();
+        if (!streamUrl) {
+          return { status: "unavailable" };
+        }
+        const resolvedStream = buildRelayResolvedStream(streamCandidate, currentPhone, prepared, infoHash, fileIdx, sessionId);
+        activeSession = {
+          phone: { ...currentPhone },
+          infoHash: resolvedStream.infoHash,
+          fileIdx: resolvedStream.fileIdx,
+          sessionId: resolvedStream.tizenP2p.sessionId || sessionId,
+          streamToken: extractStreamToken(resolvedStream.url),
+          playbackUrl: resolvedStream.url,
+          startedAt: Date.now(),
+          lastStatus: currentPhone.status || lastPhoneStatus || null
+        };
+        return {
+          status: "reconnected",
+          stream: resolvedStream,
+          resumeSeconds: Math.max(0, Number(currentSeconds) || 0)
         };
       } catch (_) {
         return { status: "unavailable" };

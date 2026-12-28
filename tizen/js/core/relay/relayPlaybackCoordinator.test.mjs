@@ -388,3 +388,74 @@ test("tryFailoverOnDisconnect requires two failed health probes before switching
   assert.equal(res.reason, "primary_still_healthy");
   assert.equal(pingCalls, 2);
 });
+
+test("buildRelayResolvedStream preserves HDR/4K filename metadata when phone returns generic or incomplete name", async () => {
+  const coordinator = createRelayPlaybackCoordinator();
+  const store = makeStore();
+  const res = await coordinator.resolveTorrentStream(
+    {
+      infoHash: SAMPLE_HASH,
+      fileIdx: 0,
+      behaviorHints: { filename: "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.HDR10+.HEVC.mkv" }
+    },
+    {},
+    {
+      store,
+      findReadyPairedPhone: async () => ({ selected: store.get().pairedPhones[0] }),
+      prepareTorrent: async (phone) => ({
+        streamUrl: `http://${phone.lastIp}:8765/stream/tok1/${SAMPLE_HASH}/1/video.mkv`,
+        fileIdx: 0,
+        filename: "video.mkv",
+        metadataReady: false
+      })
+    }
+  );
+  assert.equal(res.action, "resolved");
+  assert.equal(
+    res.stream.behaviorHints.filename,
+    "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.HDR10+.HEVC.mkv"
+  );
+});
+
+test("checkActivePhoneHealth and reconnectSamePhone refresh stream token on healthy primary phone", async () => {
+  const coordinator = createRelayPlaybackCoordinator();
+  const store = makeStore();
+  const resolved = await coordinator.resolveTorrentStream(
+    {
+      infoHash: SAMPLE_HASH,
+      fileIdx: 0,
+      behaviorHints: { filename: "Interstellar.2160p.HDR10.mkv" }
+    },
+    {},
+    {
+      store,
+      findReadyPairedPhone: async () => ({ selected: store.get().pairedPhones[0] }),
+      prepareTorrent: async (phone) => ({
+        streamUrl: `http://${phone.lastIp}:8765/stream/tok-old/${SAMPLE_HASH}/1/Interstellar.2160p.HDR10.mkv`,
+        fileIdx: 0
+      })
+    }
+  );
+  assert.equal(resolved.action, "resolved");
+
+  const healthy = await coordinator.checkActivePhoneHealth(resolved.stream, {
+    store,
+    pingPhone: async () => ({ deviceId: "p1", engineReady: true }),
+    getStatus: async () => ({ engineReady: true })
+  });
+  assert.equal(healthy, true);
+
+  const reconnected = await coordinator.reconnectSamePhone(resolved.stream, 600, {
+    store,
+    pingPhone: async () => ({ deviceId: "p1", engineReady: true }),
+    getStatus: async () => ({ engineReady: true }),
+    prepareTorrent: async (phone) => ({
+      streamUrl: `http://${phone.lastIp}:8765/stream/tok-fresh/${SAMPLE_HASH}/1/Interstellar.2160p.HDR10.mkv`,
+      fileIdx: 0
+    })
+  });
+  assert.equal(reconnected.status, "reconnected");
+  assert.equal(reconnected.resumeSeconds, 600);
+  assert.ok(reconnected.stream.url.includes("/tok-fresh/"));
+  assert.equal(reconnected.stream.behaviorHints.filename, "Interstellar.2160p.HDR10.mkv");
+});

@@ -264,7 +264,9 @@ export function createPlayerScreenMethods35() {
               typeof internals.evaluatePlaybackRisks === "function"
             ) {
               const probeTracks =
+                result.stream.tizenP2p?.audioProbe?.audioTracks ||
                 result.stream.tizenP2p?.audioProbe?.tracks ||
+                streamCandidate.tizenP2p?.audioProbe?.audioTracks ||
                 streamCandidate.tizenP2p?.audioProbe?.tracks ||
                 (typeof PlayerController.getAvPlayAudioTracks === "function"
                   ? PlayerController.getAvPlayAudioTracks()

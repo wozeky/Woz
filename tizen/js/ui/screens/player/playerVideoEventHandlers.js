@@ -147,6 +147,29 @@ export function createPlayerVideoEventHandlers(video, isTizenAvPlayPlayback) {
       normalizedPlaybackErrorDetail.includes("http") ||
       normalizedPlaybackErrorDetail.includes("timeout") ||
       normalizedPlaybackErrorDetail.includes("invalid_uri");
+    // Before playback starts, Samsung AVPlay can emit a transient error while
+    // the same native session is still preparing (and switching the panel into
+    // HDR). Never let relay failover tear down an active pre-play AVPlay session.
+    const isActiveRelayAvPlayStartupDeferral =
+      isNuvioRelayStream &&
+      !this.hasPresentedPlaybackFrame &&
+      isTizenAvPlayPlayback() &&
+      Boolean(PlayerController.avplayActive) &&
+      !PlayerController.avplayPlaybackStarted &&
+      (mediaErrorCode === 2 || mediaErrorCode === 3 || mediaErrorCode === 4);
+    if (isActiveRelayAvPlayStartupDeferral) {
+      this.loadingVisible = true;
+      this.updateLoadingVisibility();
+      if (!this.playbackStallTimer) {
+        this.schedulePlaybackStallGuard();
+      }
+      console.warn("Tizen AVPlay startup error deferred on Nuvio Relay while native session is active", {
+        url: this.activePlaybackUrl,
+        mediaErrorCode,
+        avplayError
+      });
+      return;
+    }
     if (
       isNuvioRelayStream &&
       isRelayDisconnectError &&
@@ -156,20 +179,64 @@ export function createPlayerVideoEventHandlers(video, isTizenAvPlayPlayback) {
       this.relayFailoverInFlight = true;
       const liveSeconds = Number(this.getPlaybackCurrentSeconds?.() || 0);
       const resumeSeconds = liveSeconds > 0 ? liveSeconds : Number(this.pendingPlaybackRestore?.timeSeconds || 0);
+      const preservePresentedFrame = Boolean(this.hasPresentedPlaybackFrame);
+      const preferredAvPlayEngine =
+        typeof PlayerController.getPlatformAvplayEngineName === "function"
+          ? PlayerController.getPlatformAvplayEngineName()
+          : undefined;
       this.clearPlaybackStallGuard?.();
       try {
-        const decision = typeof internals.RelaySelfHealer?.decideRecovery === "function"
-          ? internals.RelaySelfHealer.decideRecovery({
-              mediaErrorCode,
-              avplayError,
-              errorDetail: playbackErrorDetail,
-              torrentStat: internals.RelayPlaybackCoordinator.getLastTorrentStat?.() || null,
-              phoneStatus: internals.RelayPlaybackCoordinator.getLastPhoneStatus?.() || null,
-              phoneHealthy: false
-            })
-          : { action: "FAILOVER_BACKUP_PHONE" };
+        const phoneHealthy =
+          typeof internals.RelayPlaybackCoordinator?.checkActivePhoneHealth === "function"
+            ? await internals.RelayPlaybackCoordinator.checkActivePhoneHealth(currentSourceCandidate).catch(() => false)
+            : false;
+        if (!this.isActiveMountToken(mountToken)) {
+          return;
+        }
+        const decision =
+          typeof internals.RelaySelfHealer?.decideRecovery === "function"
+            ? internals.RelaySelfHealer.decideRecovery({
+                mediaErrorCode,
+                avplayError,
+                errorDetail: playbackErrorDetail,
+                torrentStat: internals.RelayPlaybackCoordinator.getLastTorrentStat?.() || null,
+                phoneStatus: internals.RelayPlaybackCoordinator.getLastPhoneStatus?.() || null,
+                phoneHealthy
+              })
+            : { action: phoneHealthy ? "RECONNECT_SAME_PHONE" : "FAILOVER_BACKUP_PHONE" };
 
-        if (decision.action === "FAILOVER_BACKUP_PHONE" || decision.action === "RECONNECT_SAME_PHONE") {
+        const resumeOnStream = (targetStream, targetUrl, targetSeconds) => {
+          if (targetStream && currentSourceCandidate && targetStream !== currentSourceCandidate) {
+            Object.assign(currentSourceCandidate, targetStream);
+            this.streamCandidates = (this.streamCandidates || []).map((entry) =>
+              entry.id === currentSourceCandidate.id ? { ...entry, ...targetStream } : entry
+            );
+          }
+          if (targetSeconds > 0) {
+            this.pendingPlaybackRestore = {
+              timeSeconds: targetSeconds,
+              paused: this.paused,
+              attempts: 0,
+              lastAttemptAt: 0
+            };
+          }
+          this.lastPlaybackErrorAt = 0;
+          this.loadingVisible = true;
+          this.updateLoadingVisibility?.();
+          void this.playStreamByUrl(targetUrl, {
+            preservePanel: true,
+            preservePlaybackState: preservePresentedFrame,
+            preservePlaybackRecoveryState: preservePresentedFrame,
+            resetSilentAudioState: false,
+            preservePendingRestore: true,
+            recoveryPositionSeconds: targetSeconds,
+            ...(preferredAvPlayEngine && internals.Environment?.isTizen?.() ? { forceEngine: preferredAvPlayEngine } : {}),
+            sourceCandidate: targetStream || currentSourceCandidate,
+            mountToken
+          });
+        };
+
+        if (decision.action === "FAILOVER_BACKUP_PHONE") {
           const failover = await internals.RelayPlaybackCoordinator.tryFailoverOnDisconnect(
             currentSourceCandidate,
             resumeSeconds
@@ -178,46 +245,68 @@ export function createPlayerVideoEventHandlers(video, isTizenAvPlayPlayback) {
             return;
           }
           if (failover?.status === "failover" && failover.stream?.url) {
-            if (currentSourceCandidate) {
-              Object.assign(currentSourceCandidate, failover.stream);
-            }
-            this.streamCandidates = (this.streamCandidates || []).map((entry) =>
-              currentSourceCandidate && entry.id === currentSourceCandidate.id ? { ...entry, ...failover.stream } : entry
-            );
-            this.pendingPlaybackRestore = {
-              timeSeconds: failover.resumeSeconds,
-              paused: this.paused,
-              attempts: 0,
-              lastAttemptAt: 0
-            };
-            this.lastPlaybackErrorAt = 0;
-            this.loadingVisible = true;
-            this.updateLoadingVisibility?.();
-            void this.playStreamByUrl(failover.stream.url, {
-              preservePanel: true,
-              preservePendingRestore: true,
-              sourceCandidate: failover.stream,
-              mountToken
-            });
+            resumeOnStream(failover.stream, failover.stream.url, failover.resumeSeconds);
             return;
           }
-          // Bounded same-phone reconnect when no backup phone switched over
-          if (decision.action === "RECONNECT_SAME_PHONE" && errorPlaybackUrl) {
-            this.pendingPlaybackRestore = {
-              timeSeconds: resumeSeconds,
-              paused: this.paused,
-              attempts: 0,
-              lastAttemptAt: 0
-            };
-            this.lastPlaybackErrorAt = 0;
-            this.loadingVisible = true;
-            this.updateLoadingVisibility?.();
-            void this.playStreamByUrl(errorPlaybackUrl, {
-              preservePanel: true,
-              preservePendingRestore: true,
-              sourceCandidate: currentSourceCandidate,
-              mountToken
-            });
+          // If the primary phone turned out to still be healthy (e.g. transient
+          // TCP drop/reset while no backup phone switched over), perform a bounded
+          // same-phone reconnect instead of immediately failing playback.
+          if (failover?.reason === "primary_still_healthy") {
+            const fallbackDecision =
+              typeof internals.RelaySelfHealer?.decideRecovery === "function"
+                ? internals.RelaySelfHealer.decideRecovery({
+                    mediaErrorCode,
+                    avplayError,
+                    errorDetail: playbackErrorDetail,
+                    torrentStat: internals.RelayPlaybackCoordinator.getLastTorrentStat?.() || null,
+                    phoneStatus: internals.RelayPlaybackCoordinator.getLastPhoneStatus?.() || null,
+                    phoneHealthy: true
+                  })
+                : { action: "RECONNECT_SAME_PHONE" };
+            if (fallbackDecision.action === "RECONNECT_SAME_PHONE") {
+              const refreshed =
+                typeof internals.RelayPlaybackCoordinator?.reconnectSamePhone === "function"
+                  ? await internals.RelayPlaybackCoordinator.reconnectSamePhone(currentSourceCandidate, resumeSeconds).catch(() => null)
+                  : null;
+              if (!this.isActiveMountToken(mountToken)) {
+                return;
+              }
+              const targetStream = refreshed?.status === "reconnected" && refreshed.stream?.url ? refreshed.stream : currentSourceCandidate;
+              const targetUrl = refreshed?.status === "reconnected" && refreshed.stream?.url ? refreshed.stream.url : errorPlaybackUrl;
+              if (targetUrl) {
+                resumeOnStream(targetStream, targetUrl, resumeSeconds);
+                return;
+              }
+            }
+          }
+        } else if (decision.action === "RECONNECT_SAME_PHONE") {
+          // Refresh stream token / prepare on the healthy primary phone when possible,
+          // falling back to the current playback URL if already valid.
+          const refreshed =
+            typeof internals.RelayPlaybackCoordinator?.reconnectSamePhone === "function"
+              ? await internals.RelayPlaybackCoordinator.reconnectSamePhone(currentSourceCandidate, resumeSeconds).catch(() => null)
+              : null;
+          if (!this.isActiveMountToken(mountToken)) {
+            return;
+          }
+          if (refreshed?.status === "reconnected" && refreshed.stream?.url) {
+            resumeOnStream(refreshed.stream, refreshed.stream.url, refreshed.resumeSeconds);
+            return;
+          }
+          // If same-phone refresh failed (phone went down), attempt backup failover before giving up.
+          const failover = await internals.RelayPlaybackCoordinator.tryFailoverOnDisconnect(
+            currentSourceCandidate,
+            resumeSeconds
+          );
+          if (!this.isActiveMountToken(mountToken)) {
+            return;
+          }
+          if (failover?.status === "failover" && failover.stream?.url) {
+            resumeOnStream(failover.stream, failover.stream.url, failover.resumeSeconds);
+            return;
+          }
+          if (errorPlaybackUrl && phoneHealthy) {
+            resumeOnStream(currentSourceCandidate, errorPlaybackUrl, resumeSeconds);
             return;
           }
         }

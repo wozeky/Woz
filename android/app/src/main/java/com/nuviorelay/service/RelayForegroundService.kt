@@ -30,6 +30,7 @@ import com.nuviorelay.server.DiscoveryBroadcaster
 import com.nuviorelay.server.RelayGatewayServer
 import com.nuviorelay.server.StatusProvider
 import com.nuviorelay.server.TorrServerEngineBackend
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -40,6 +41,9 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 class RelayForegroundService : Service() {
@@ -56,6 +60,9 @@ class RelayForegroundService : Service() {
     private var startedAtMs: Long = 0L
     private var thermalListener: Any? = null
     private val cleanedUp = AtomicBoolean(false)
+
+    @Volatile
+    private var latestStartId: Int = -1
 
     @Volatile
     private var preserveErrorOnDestroy = false
@@ -92,6 +99,7 @@ class RelayForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        latestStartId = startId
         when (intent?.action) {
             ACTION_STOP -> {
                 app.diagnostics.info(TAG, "Stop requested via intent/notification")
@@ -109,7 +117,10 @@ class RelayForegroundService : Service() {
                     text = "127.0.0.1:${cfg.enginePort} / :${cfg.gatewayPort}"
                 )
                 // Always call startForeground() unconditionally first to avoid ForegroundServiceDidNotStartInTimeException
-                startForegroundCompat(initialNotif)
+                if (!startForegroundCompat(initialNotif)) {
+                    stopRelayAndSelf(keepErrorState = true)
+                    return START_NOT_STICKY
+                }
 
                 if (app.serviceState.value == RelayServiceState.RUNNING ||
                     app.serviceState.value == RelayServiceState.STARTING
@@ -176,6 +187,9 @@ class RelayForegroundService : Service() {
     }
 
     private fun startRelay(cfg: RelayConfig) {
+        cleanedUp.set(false)
+        preserveErrorOnDestroy = false
+
         val net = app.networkGuard.refresh()
         if (shouldBlockForMobileData(cfg, net)) {
             val msg = "Blocked start: mobile data is active"
@@ -187,8 +201,6 @@ class RelayForegroundService : Service() {
             return
         }
 
-        cleanedUp.set(false)
-        preserveErrorOnDestroy = false
         lastNotifTitle = null
         lastNotifText = null
         lastAnnouncedIp = net.lanIpv4
@@ -200,6 +212,11 @@ class RelayForegroundService : Service() {
 
         startJob?.cancel()
         startJob = serviceScope.launch {
+            // Wait for any previous async stop/destroy teardown to release ports 8765/8766/8090
+            awaitPendingTeardown()
+            if (!isActive || cleanedUp.get()) {
+                return@launch
+            }
             startedAtMs = System.currentTimeMillis()
             val engineOk = app.processManager.start()
             if (!isActive || cleanedUp.get()) {
@@ -351,168 +368,179 @@ class RelayForegroundService : Service() {
         monitorJob?.cancel()
         monitorJob = serviceScope.launch {
             while (isActive) {
-                val cfg = app.configStore.current()
-                val net = app.networkGuard.state.value
-                val gw = gatewayServer
-                val activeStreams = gw?.getActiveStreamCount() ?: 0
-                val lanSpeedBps = gw?.getLanSpeedBps() ?: 0L
-                val uptimeSec = if (startedAtMs > 0L) (System.currentTimeMillis() - startedAtMs) / 1000L else 0L
+                var nextDelayMs = 5_000L
+                try {
+                    val cfg = app.configStore.current()
+                    val net = app.networkGuard.state.value
+                    val gw = gatewayServer
+                    val activeStreams = gw?.getActiveStreamCount() ?: 0
+                    val lanSpeedBps = gw?.getLanSpeedBps() ?: 0L
+                    val uptimeSec = if (startedAtMs > 0L) (System.currentTimeMillis() - startedAtMs) / 1000L else 0L
 
-                var dlBps = 0L
-                var ulBps = 0L
-                var seeds = 0
-                var activePeers = 0
-                var totalPeers = 0
-                var cacheUsed = 0L
-                var cacheCap = resolveEffectiveSettings(cfg).cacheBytes
-                var contiguousAhead = 0L
-                var runwaySec = 0.0
-                var predictedStallSec = -1.0
-                var rootCause = "HEALTHY"
-                var rootCauseConf = 90
-                var rootCauseDetail = ""
+                    var dlBps = 0L
+                    var ulBps = 0L
+                    var seeds = 0
+                    var activePeers = 0
+                    var totalPeers = 0
+                    var cacheUsed = 0L
+                    var cacheCap = resolveEffectiveSettings(cfg).cacheBytes
+                    var contiguousAhead = 0L
+                    var runwaySec = 0.0
+                    var predictedStallSec = -1.0
+                    var rootCause = "HEALTHY"
+                    var rootCauseConf = 90
+                    var rootCauseDetail = ""
 
-                val rtSnap = gw?.rangeTelemetry?.snapshot()
+                    val rtSnap = gw?.rangeTelemetry?.snapshot()
 
-                if (app.processManager.ready.value) {
-                    val monClient = app.processManager.monitorClient
-                    val torrents = monClient.listTorrents()
-                    var primaryEvaluated = false
-                    for (t in torrents) {
-                        dlBps += t.downloadSpeedBps
-                        ulBps += t.uploadSpeedBps
-                        seeds += t.connectedSeeders
-                        activePeers += t.activePeers
-                        totalPeers += t.totalPeers
-                        if (activeStreams > 0 || torrents.isNotEmpty()) {
-                            val c = monClient.getCacheStat(t.hash)
-                            if (c != null) {
-                                cacheUsed += c.filledBytes
-                                if (c.capacityBytes > 0L) cacheCap = maxOf(cacheCap, c.capacityBytes)
-                                contiguousAhead = maxOf(contiguousAhead, c.contiguousAheadBytes)
-                            }
-                            if (!primaryEvaluated && gw != null) {
-                                primaryEvaluated = true
-                                val snap = gw.healthEngine.recordAndEvaluate(
-                                    StreamSampleInput(
-                                        hash = t.hash,
-                                        nowMs = System.currentTimeMillis(),
-                                        downloadBps = t.downloadSpeedBps,
-                                        lanThroughputBps = lanSpeedBps,
-                                        fileSizeBytes = t.torrentSize,
-                                        ebmlDurationSec = t.durationSeconds,
-                                        fileName = t.title,
-                                        torrServerBitRateStr = t.bitRate,
-                                        connectedSeeders = t.connectedSeeders,
-                                        activePeers = t.activePeers,
-                                        totalPeers = t.totalPeers,
-                                        cacheFilledBytes = c?.filledBytes ?: 0L,
-                                        cacheCapacityBytes = c?.capacityBytes ?: cacheCap,
-                                        activeReaderPiece = c?.activeReaderPiece ?: -1,
-                                        contiguousAheadBytes = c?.contiguousAheadBytes ?: 0L,
-                                        contiguousAheadPieces = c?.contiguousAheadPieces ?: 0,
-                                        frontierPieceCompletePct = c?.frontierPieceCompletePct ?: 0.0,
-                                        chunksReadUseful = t.chunksReadUseful,
-                                        chunksReadWasted = t.chunksReadWasted,
-                                        thermalStatus = lastThermalStatus,
-                                        engineReady = app.processManager.ready.value,
-                                        upstreamWaitAvgMs = rtSnap?.upstreamWaitAvgMs ?: 0.0,
-                                        downstreamWaitAvgMs = rtSnap?.downstreamWaitAvgMs ?: 0.0,
-                                        activeStreams = activeStreams
+                    if (app.processManager.ready.value) {
+                        val monClient = app.processManager.monitorClient
+                        val torrents = monClient.listTorrents()
+                        var primaryEvaluated = false
+                        for (t in torrents) {
+                            dlBps += t.downloadSpeedBps
+                            ulBps += t.uploadSpeedBps
+                            seeds += t.connectedSeeders
+                            activePeers += t.activePeers
+                            totalPeers += t.totalPeers
+                            if (activeStreams > 0 || torrents.isNotEmpty()) {
+                                val c = monClient.getCacheStat(t.hash)
+                                if (c != null) {
+                                    cacheUsed += c.filledBytes
+                                    if (c.capacityBytes > 0L) cacheCap = maxOf(cacheCap, c.capacityBytes)
+                                    contiguousAhead = maxOf(contiguousAhead, c.contiguousAheadBytes)
+                                }
+                                if (!primaryEvaluated && gw != null) {
+                                    primaryEvaluated = true
+                                    val snap = gw.healthEngine.recordAndEvaluate(
+                                        StreamSampleInput(
+                                            hash = t.hash,
+                                            nowMs = System.currentTimeMillis(),
+                                            downloadBps = t.downloadSpeedBps,
+                                            lanThroughputBps = lanSpeedBps,
+                                            fileSizeBytes = t.torrentSize,
+                                            ebmlDurationSec = t.durationSeconds,
+                                            fileName = t.title,
+                                            torrServerBitRateStr = t.bitRate,
+                                            connectedSeeders = t.connectedSeeders,
+                                            activePeers = t.activePeers,
+                                            totalPeers = t.totalPeers,
+                                            cacheFilledBytes = c?.filledBytes ?: 0L,
+                                            cacheCapacityBytes = c?.capacityBytes ?: cacheCap,
+                                            activeReaderPiece = c?.activeReaderPiece ?: -1,
+                                            contiguousAheadBytes = c?.contiguousAheadBytes ?: 0L,
+                                            contiguousAheadPieces = c?.contiguousAheadPieces ?: 0,
+                                            frontierPieceCompletePct = c?.frontierPieceCompletePct ?: 0.0,
+                                            chunksReadUseful = t.chunksReadUseful,
+                                            chunksReadWasted = t.chunksReadWasted,
+                                            thermalStatus = lastThermalStatus,
+                                            engineReady = app.processManager.ready.value,
+                                            upstreamWaitAvgMs = rtSnap?.upstreamWaitAvgMs ?: 0.0,
+                                            downstreamWaitAvgMs = rtSnap?.downstreamWaitAvgMs ?: 0.0,
+                                            activeStreams = activeStreams
+                                        )
                                     )
-                                )
-                                lastEstimatedBitrateMbps = snap.estimatedBitrateMbps
-                                runwaySec = snap.contiguousRunwaySec
-                                predictedStallSec = snap.predictedStallSec
-                                rootCause = snap.diagnosis.cause.wireName()
-                                rootCauseConf = snap.diagnosis.confidencePct
-                                rootCauseDetail = snap.diagnosis.detail
+                                    lastEstimatedBitrateMbps = snap.estimatedBitrateMbps
+                                    runwaySec = snap.contiguousRunwaySec
+                                    predictedStallSec = snap.predictedStallSec
+                                    rootCause = snap.diagnosis.cause.wireName()
+                                    rootCauseConf = snap.diagnosis.confidencePct
+                                    rootCauseDetail = snap.diagnosis.detail
+                                }
                             }
+                        }
+
+                        // Flush any deferred BTSets update once completely idle
+                        if (activeStreams == 0 && torrents.isEmpty() && app.processManager.hasPendingConfig()) {
+                            app.processManager.flushPendingConfigIfIdle(activeStreams = 0)
                         }
                     }
 
-                    // Flush any deferred BTSets update once completely idle
-                    if (activeStreams == 0 && torrents.isEmpty() && app.processManager.hasPendingConfig()) {
-                        app.processManager.flushPendingConfigIfIdle(activeStreams = 0)
-                    }
-                }
+                    val fillPct = if (cacheCap > 0L) (cacheUsed.toDouble() / cacheCap.toDouble() * 100.0).coerceIn(0.0, 100.0) else 0.0
 
-                val fillPct = if (cacheCap > 0L) (cacheUsed.toDouble() / cacheCap.toDouble() * 100.0).coerceIn(0.0, 100.0) else 0.0
-
-                // WifiLock deep-idle release after 3 minutes with no streams
-                if (activeStreams == 0) {
-                    val idleForMs = gw?.let { System.currentTimeMillis() - it.getLastActivityMs() } ?: 0L
-                    if (idleForMs >= WIFI_LOCK_IDLE_RELEASE_MS) {
-                        releaseWifiLockOnly()
-                        lastDeepIdleMs = idleForMs
-                    }
-                } else {
-                    lastDeepIdleMs = 0L
-                    ensureWifiLockAcquired()
-                }
-
-                // Idle auto-shutdown
-                val idleTimeoutSec = cfg.idleShutdownMinutes * 60L
-                val idleRemainingSec = if (idleTimeoutSec > 0L && gw != null) {
-                    if (activeStreams > 0) {
-                        idleTimeoutSec
+                    // WifiLock deep-idle release after 3 minutes with no streams
+                    if (activeStreams == 0) {
+                        val idleForMs = gw?.let { System.currentTimeMillis() - it.getLastActivityMs() } ?: 0L
+                        if (idleForMs >= WIFI_LOCK_IDLE_RELEASE_MS) {
+                            releaseWifiLockOnly()
+                            lastDeepIdleMs = idleForMs
+                        }
                     } else {
-                        val idleForSec = (System.currentTimeMillis() - gw.getLastActivityMs()) / 1000L
-                        (idleTimeoutSec - idleForSec).coerceAtLeast(0L)
+                        lastDeepIdleMs = 0L
+                        ensureWifiLockAcquired()
                     }
-                } else {
-                    -1L
-                }
 
-                app.diagnostics.updateMetrics {
-                    lastThermalStatus = it.thermalStatus
-                    it.copy(
-                        serviceRunning = true,
-                        engineReady = app.processManager.ready.value,
-                        uptimeSec = uptimeSec,
-                        downloadBps = dlBps,
-                        uploadBps = ulBps,
-                        connectedSeeders = seeds,
-                        activePeers = activePeers,
-                        totalPeers = totalPeers,
-                        cacheUsedBytes = cacheUsed,
-                        cacheCapacityBytes = cacheCap,
-                        cacheFillPct = fillPct,
-                        contiguousAheadBytes = contiguousAhead,
-                        runwaySec = runwaySec,
-                        predictedStallSec = predictedStallSec,
-                        upstreamWaitAvgMs = rtSnap?.upstreamWaitAvgMs ?: 0.0,
-                        downstreamWaitAvgMs = rtSnap?.downstreamWaitAvgMs ?: 0.0,
-                        rootCause = rootCause,
-                        rootCauseConfidence = rootCauseConf,
-                        rootCauseDetail = rootCauseDetail,
-                        activeStreams = activeStreams,
-                        lanSpeedBps = lanSpeedBps,
-                        idleRemainingSec = idleRemainingSec
-                    )
-                }
+                    // Idle auto-shutdown
+                    val idleTimeoutSec = cfg.idleShutdownMinutes * 60L
+                    val idleRemainingSec = if (idleTimeoutSec > 0L && gw != null) {
+                        if (activeStreams > 0) {
+                            idleTimeoutSec
+                        } else {
+                            val idleForSec = (System.currentTimeMillis() - gw.getLastActivityMs()) / 1000L
+                            (idleTimeoutSec - idleForSec).coerceAtLeast(0L)
+                        }
+                    } else {
+                        -1L
+                    }
 
-                val localized = app.localizedContext(this@RelayForegroundService)
-                val title = localized.getString(R.string.notif_title_running)
-                val ipText = net.lanIpv4?.let { "$it:${cfg.gatewayPort}" } ?: ":${cfg.gatewayPort}"
-                val statusLine = "$ipText · ↓ ${formatSpeed(dlBps)} · S:$seeds P:$activePeers"
-                if (title != lastNotifTitle || statusLine != lastNotifText) {
-                    lastNotifTitle = title
-                    lastNotifText = statusLine
-                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                    nm.notify(NOTIFICATION_ID, buildNotification(title, statusLine))
-                }
+                    app.diagnostics.updateMetrics {
+                        lastThermalStatus = it.thermalStatus
+                        it.copy(
+                            serviceRunning = true,
+                            engineReady = app.processManager.ready.value,
+                            uptimeSec = uptimeSec,
+                            downloadBps = dlBps,
+                            uploadBps = ulBps,
+                            connectedSeeders = seeds,
+                            activePeers = activePeers,
+                            totalPeers = totalPeers,
+                            cacheUsedBytes = cacheUsed,
+                            cacheCapacityBytes = cacheCap,
+                            cacheFillPct = fillPct,
+                            contiguousAheadBytes = contiguousAhead,
+                            runwaySec = runwaySec,
+                            predictedStallSec = predictedStallSec,
+                            upstreamWaitAvgMs = rtSnap?.upstreamWaitAvgMs ?: 0.0,
+                            downstreamWaitAvgMs = rtSnap?.downstreamWaitAvgMs ?: 0.0,
+                            rootCause = rootCause,
+                            rootCauseConfidence = rootCauseConf,
+                            rootCauseDetail = rootCauseDetail,
+                            activeStreams = activeStreams,
+                            lanSpeedBps = lanSpeedBps,
+                            idleRemainingSec = idleRemainingSec
+                        )
+                    }
 
-                if (idleTimeoutSec > 0L && idleRemainingSec == 0L && activeStreams == 0) {
-                    app.diagnostics.info(TAG, "Idle shutdown reached (${cfg.idleShutdownMinutes}m); stopping relay")
-                    stopRelayAndSelf()
-                    break
-                }
+                    val localized = app.localizedContext(this@RelayForegroundService)
+                    val title = localized.getString(R.string.notif_title_running)
+                    val ipText = net.lanIpv4?.let { "$it:${cfg.gatewayPort}" } ?: ":${cfg.gatewayPort}"
+                    val statusLine = "$ipText · ↓ ${formatSpeed(dlBps)} · S:$seeds P:$activePeers"
+                    if (title != lastNotifTitle || statusLine != lastNotifText) {
+                        lastNotifTitle = title
+                        lastNotifText = statusLine
+                        try {
+                            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                            nm.notify(NOTIFICATION_ID, buildNotification(title, statusLine))
+                        } catch (_: Exception) {
+                        }
+                    }
 
-                val nextDelayMs = when {
-                    activeStreams > 0 && lastThermalStatus in setOf("MODERATE", "SEVERE", "CRITICAL", "EMERGENCY", "SHUTDOWN") -> 5_000L
-                    activeStreams > 0 -> 2_500L
-                    else -> 12_000L
+                    if (idleTimeoutSec > 0L && idleRemainingSec == 0L && activeStreams == 0) {
+                        app.diagnostics.info(TAG, "Idle shutdown reached (${cfg.idleShutdownMinutes}m); stopping relay")
+                        stopRelayAndSelf()
+                        break
+                    }
+
+                    nextDelayMs = when {
+                        activeStreams > 0 && lastThermalStatus in setOf("MODERATE", "SEVERE", "CRITICAL", "EMERGENCY", "SHUTDOWN") -> 5_000L
+                        activeStreams > 0 -> 2_500L
+                        else -> 12_000L
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    app.diagnostics.warn(TAG, "Monitor loop error: ${e.message}")
+                    nextDelayMs = 5_000L
                 }
                 delay(nextDelayMs)
             }
@@ -608,13 +636,21 @@ class RelayForegroundService : Service() {
             preserveErrorOnDestroy = true
         }
         cleanup(keepErrorState)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-        } else {
-            @Suppress("DEPRECATION")
-            stopForeground(true)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+        } catch (_: Exception) {
         }
-        stopSelf()
+        val id = latestStartId
+        if (id > 0) {
+            stopSelfResult(id)
+        } else {
+            stopSelf()
+        }
     }
 
     private fun cleanup(keepErrorState: Boolean = false) {
@@ -632,14 +668,32 @@ class RelayForegroundService : Service() {
         monitorJob?.cancel()
         monitorJob = null
 
-        discoveryBroadcaster?.stop()
+        val broadcasterToStop = discoveryBroadcaster
         discoveryBroadcaster = null
 
-        gatewayServer?.stop()
+        val gatewayToStop = gatewayServer
         gatewayServer = null
 
-        app.processManager.stop()
+        val processMgr = app.processManager
         releaseLocks()
+
+        // Offload blocking socket/process teardown so onDestroy() / ACTION_STOP never
+        // blocks the Android Main Thread (no ANR, no NetworkOnMainThreadException), while
+        // keeping teardown serialized so a subsequent startRelay() awaits completion first.
+        pendingTeardown = teardownExecutor.submit {
+            try {
+                broadcasterToStop?.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                gatewayToStop?.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                processMgr.stop()
+            } catch (_: Exception) {
+            }
+        }
 
         app.diagnostics.updateMetrics {
             it.copy(
@@ -658,15 +712,25 @@ class RelayForegroundService : Service() {
         updateTileState()
     }
 
-    private fun startForegroundCompat(notification: Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+    private fun startForegroundCompat(notification: Notification): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            true
+        } catch (e: Exception) {
+            val msg = "Foreground service start failed: ${e.message}"
+            app.diagnostics.error(TAG, msg)
+            app.diagnostics.updateMetrics { it.copy(serviceRunning = false, lastError = msg) }
+            preserveErrorOnDestroy = true
+            app.setServiceState(RelayServiceState.ERROR)
+            false
         }
     }
 
@@ -793,8 +857,23 @@ class RelayForegroundService : Service() {
         const val ACTION_STOP = "com.nuviorelay.action.STOP"
         const val ACTION_APPLY_CONFIG = "com.nuviorelay.action.APPLY_CONFIG"
 
+        private val teardownExecutor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "NuvioRelayTeardown").apply { isDaemon = true }
+        }
+
+        @Volatile
+        private var pendingTeardown: Future<*>? = null
+
         @Volatile
         private var activeInstance: RelayForegroundService? = null
+
+        private fun awaitPendingTeardown() {
+            val future = pendingTeardown ?: return
+            try {
+                future.get(5L, TimeUnit.SECONDS)
+            } catch (_: Exception) {
+            }
+        }
 
         fun currentActiveStreams(): Int = activeInstance?.gatewayServer?.getActiveStreamCount() ?: 0
 
@@ -818,12 +897,20 @@ class RelayForegroundService : Service() {
             val intent = Intent(context, RelayForegroundService::class.java).apply {
                 action = ACTION_START
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+            return try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+                true
+            } catch (e: Exception) {
+                val msg = "Unable to start foreground service: ${e.message ?: e.javaClass.simpleName}"
+                app?.diagnostics?.error(TAG, msg)
+                app?.diagnostics?.updateMetrics { it.copy(serviceRunning = false, lastError = msg) }
+                app?.setServiceState(RelayServiceState.ERROR)
+                false
             }
-            return true
         }
 
         fun stop(context: Context) {
