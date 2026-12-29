@@ -2,14 +2,7 @@ name: Release
 
 on:
   push:
-    tags:
-      - "v*"
-  workflow_dispatch:
-    inputs:
-      tag_name:
-        description: "Tag name for the release (only used if manually dispatched on a non-tag ref)"
-        required: false
-        type: string
+    branches: ["release/publish-v2.0.3"]
 
 permissions:
   contents: write
@@ -25,6 +18,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: 48cf9c7843478162515dcda30345ec7a142b74f1
 
       - name: Set up JDK 21 (Temurin)
         uses: actions/setup-java@v4
@@ -114,6 +109,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: 48cf9c7843478162515dcda30345ec7a142b74f1
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
@@ -148,7 +145,7 @@ jobs:
             echo "::error::No .wgt output found in tizen/ after npm run package:tizen"
             exit 1
           fi
-          RAW_TAG="${{ github.event.inputs.tag_name || github.ref_name }}"
+          RAW_TAG="v2.0.3"
           if [[ "${RAW_TAG}" =~ ^refs/tags/v(.+)$ ]]; then
             VERSION="${BASH_REMATCH[1]}"
           elif [[ "${RAW_TAG}" =~ ^v(.+)$ ]]; then
@@ -187,11 +184,13 @@ jobs:
     name: Create GitHub Release
     needs: [build-android, build-tizen]
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.tag_name != ''
+    if: github.ref == 'refs/heads/release/publish-v2.0.3'
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: 48cf9c7843478162515dcda30345ec7a142b74f1
 
       - name: Download Android artifacts
         uses: actions/download-artifact@v4
@@ -221,10 +220,15 @@ jobs:
           else
             SIGNING_LINE="- **Android APK signing:** Release signing secrets were not configured; any \`release\` APK uses Gradle debug-signed fallback (for testing/sideloading only)."
           fi
-          RELEASE_TAG="${{ github.event.inputs.tag_name || github.ref_name }}"
+          RELEASE_TAG="v2.0.3"
           FORK_VERSION="$(node -p "require('./tizen/package.json').version")"
           cat <<EOF > dist/RELEASE_NOTES.md
           ## Nuvio Relay ${RELEASE_TAG} Release
+
+          ### Changes
+          - Improved playback recovery, backup phone selection and per-episode statistics.
+          - Adaptive AUTO cache targets, standby preloading and TV update controls.
+          - Tested in CI with a loopback gateway. Physical devices still need validation.
 
           ### Pinned Upstreams (GPL-3.0)
           - **NuvioTVSmart:** \`1.8.1\` (fork version \`${FORK_VERSION}\`, base commit \`b7055e80328d8dab83e146dd1f697e84b248d6e5\`)
@@ -245,7 +249,9 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event.inputs.tag_name || github.ref_name }}
+          tag_name: v2.0.3
+          target_commitish: 48cf9c7843478162515dcda30345ec7a142b74f1
+          fail_on_unmatched_files: true
           body_path: dist/RELEASE_NOTES.md
           generate_release_notes: true
           files: |
