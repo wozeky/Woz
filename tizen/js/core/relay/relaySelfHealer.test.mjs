@@ -81,3 +81,30 @@ test("RelaySelfHealer rolls back failover cooldown when failover fails and prior
   assert.equal(unresponsive.action, "FAILOVER_BACKUP_PHONE");
   assert.equal(unresponsive.skipPrimaryHealthCheck, true);
 });
+
+test("failover cooldown is committed only after playback advances at the resume position", () => {
+  let now = 100000;
+  const healer = createRelaySelfHealer({ nowMs: () => now });
+  const start = () => {
+    assert.equal(healer.decideRecovery({ phoneHealthy: false }).action, "FAILOVER_BACKUP_PHONE");
+    healer.awaitPlayback("next", 500);
+  };
+  start();
+  healer.observePlayback("old", 500, true);
+  healer.observePlayback("old", 501, true);
+  healer.observePlayback("next", 0, true);
+  healer.observePlayback("next", 1, true);
+  healer.observePlayback("next", 500, false);
+  healer.observePlayback("next", 501, true);
+  healer.rejectPlayback("next");
+  assert.equal(healer.getLastDiagnosis().failoverCooldownActive, false);
+  start();
+  now += 31000;
+  healer.observePlayback("next", 500, true);
+  assert.equal(healer.getLastDiagnosis().failoverCooldownActive, false);
+  start();
+  healer.observePlayback("next", 500, true);
+  healer.observePlayback("next", 500.4, true);
+  healer.rejectPlayback("next");
+  assert.equal(healer.getLastDiagnosis().failoverCooldownActive, true);
+});

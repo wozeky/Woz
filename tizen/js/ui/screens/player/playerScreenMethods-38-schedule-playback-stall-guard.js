@@ -167,6 +167,8 @@ export function createPlayerScreenMethods38() {
             currentCandidate?.tizenP2p?.baseUrlKind === "nuvio-relay" ||
             currentCandidate?.raw?.tizenP2p?.baseUrlKind === "nuvio-relay";
           if (isNuvioRelay) {
+            const stalledRelayUrl = this.activePlaybackUrl;
+            internals.RelaySelfHealer?.rejectPlayback?.(stalledRelayUrl);
             internals.RelayPlaybackCoordinator?.recordPlaybackStall?.(currentCandidate);
             if (
               !this.relayFailoverInFlight &&
@@ -175,7 +177,7 @@ export function createPlayerScreenMethods38() {
             ) {
               const mountToken = this.playerMountToken;
               const phoneHealthy = await internals.RelayPlaybackCoordinator.checkActivePhoneHealth(currentCandidate).catch(() => false);
-              if (!this.isActiveMountToken(mountToken)) {
+              if (!this.isActiveMountToken(mountToken) || this.activePlaybackUrl !== stalledRelayUrl || this.relayFailoverInFlight) {
                 return;
               }
               if (!phoneHealthy) {
@@ -201,8 +203,10 @@ export function createPlayerScreenMethods38() {
                       { skipHealthCheck: Boolean(decision.skipPrimaryHealthCheck) }
                     );
                     const succeeded = failover?.status === "failover" && Boolean(failover.stream?.url);
-                    internals.RelaySelfHealer?.recordFailoverOutcome?.({ succeeded });
-                    if (succeeded && this.isActiveMountToken(mountToken)) {
+                    if (!this.isActiveMountToken(mountToken) || this.activePlaybackUrl !== stalledRelayUrl || failover?.reason === "superseded") return;
+                    if (!succeeded) internals.RelaySelfHealer?.recordFailoverOutcome?.({ succeeded: false });
+                    if (succeeded) {
+                      internals.RelaySelfHealer?.awaitPlayback?.(failover.stream.url, failover.resumeSeconds);
                       if (currentCandidate && failover.stream !== currentCandidate) {
                         Object.assign(currentCandidate, failover.stream);
                         this.streamCandidates = (this.streamCandidates || []).map((entry) =>
@@ -238,6 +242,7 @@ export function createPlayerScreenMethods38() {
                       return;
                     }
                   } catch (_) {
+                    if (!this.isActiveMountToken(mountToken) || this.activePlaybackUrl !== stalledRelayUrl) return;
                     internals.RelaySelfHealer?.recordFailoverOutcome?.({ succeeded: false });
                   } finally {
                     this.relayFailoverInFlight = false;

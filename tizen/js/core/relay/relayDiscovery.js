@@ -10,7 +10,7 @@ import { RelaySettingsStore, extractIpv4SubnetPrefix } from "./relaySettingsStor
 
 const WARMUP_DEBOUNCE_MS = 10000;
 const DEFAULT_SUBNET_PREFIXES = ["192.168.1", "192.168.0"];
-const MAX_SMART_SCAN_HOSTS = 768;
+const MAX_SMART_SCAN_HOSTS = 1022;
 
 let lastDiscoveryResult = null;
 let lastWarmUpAt = 0;
@@ -152,7 +152,7 @@ export function buildPrioritizedHostList(subnetPrefix) {
 }
 
 /**
- * Builds a CIDR-aware scan list capped at MAX_SMART_SCAN_HOSTS (768),
+ * Builds a CIDR-aware scan list capped at MAX_SMART_SCAN_HOSTS (1022),
  * strictly obeying /22, /23, /24, /25..30 host boundaries and prioritizing DHCP ranges across slices.
  */
 export function buildSmartHostList(tvProfile = {}, { pairedPhones = [], maxHosts = MAX_SMART_SCAN_HOSTS } = {}) {
@@ -172,14 +172,6 @@ export function buildSmartHostList(tvProfile = {}, { pairedPhones = [], maxHosts
     return true;
   };
 
-  // Seed with paired phones' lastIp & ipHistory first
-  (Array.isArray(pairedPhones) ? pairedPhones : []).forEach((phone) => {
-    if (phone?.lastIp) pushIp(phone.lastIp);
-    if (Array.isArray(phone?.ipHistory)) {
-      phone.ipHistory.forEach(pushIp);
-    }
-  });
-
   const tvPrefix = tvProfile?.prefix || extractIpv4SubnetPrefix(tvProfile?.ip || "");
   const ipP = parseIpv4(tvProfile?.ip || "");
   const prefixLen = Math.max(8, Math.min(30, Number(tvProfile?.prefixLength) || 24));
@@ -194,6 +186,16 @@ export function buildSmartHostList(tvProfile = {}, { pairedPhones = [], maxHosts
         pushIp(uintToIpv4(hostU >>> 0));
       }
     };
+
+    // Stale DHCP history must not consume the scan budget or escape this subnet.
+    const addKnown = (ip) => {
+      const parts = parseIpv4(ip);
+      if (parts && isPrivateIpv4Octets(parts[0], parts[1])) pushIfHost(ipv4ToUint(parts));
+    };
+    for (const phone of pairedPhones || []) {
+      addKnown(phone?.lastIp);
+      if (Array.isArray(phone?.ipHistory)) phone.ipHistory.forEach(addKnown);
+    }
 
     if (prefixLen > 24) {
       // Bug #3 fix: for /25../30 strictly stay inside (netU, bcastU) and exclude subnet network/broadcast.
@@ -258,6 +260,14 @@ export function buildSmartHostList(tvProfile = {}, { pairedPhones = [], maxHosts
     return out;
   }
 
+  // Seed with paired phones' lastIp & ipHistory first
+  (Array.isArray(pairedPhones) ? pairedPhones : []).forEach((phone) => {
+    if (phone?.lastIp) pushIp(phone.lastIp);
+    if (Array.isArray(phone?.ipHistory)) {
+      phone.ipHistory.forEach(pushIp);
+    }
+  });
+
   if (tvPrefix && isValidIpv4Prefix(tvPrefix)) {
     buildPrioritizedHostList(tvPrefix).forEach(pushIp);
   }
@@ -298,6 +308,11 @@ export function detectLocalSubnetPrefixes({ pairedPhones = [], store = RelaySett
 
 export function detectLocalSubnetPrefix(options = {}) {
   return detectLocalSubnetPrefixes(options)[0] || DEFAULT_SUBNET_PREFIXES[0];
+}
+
+export function isReadyRelay(phone) {
+  return phone?.engineReady === true && ![phone.thermalStatus, phone.status?.thermalStatus]
+    .some((value) => ["CRITICAL", "EMERGENCY", "SHUTDOWN"].includes(String(value || "").trim().toUpperCase()));
 }
 
 export function scorePhone(phone = {}, { perfStore = RelayPerformanceStore } = {}) {
@@ -418,7 +433,7 @@ async function enrichPairedMatch(pairedPhone, ping, ip, port, { timeoutMs, fetch
 }
 
 function createDiagnosticsSummary({ tvProfile, udpCount = 0, layer1Count = 0, layer2Scanned = 0, online = [], elapsedMs = 0 }) {
-  const readyCount = online.filter((p) => p.engineReady).length;
+  const readyCount = online.filter(isReadyRelay).length;
   let reason = "OK";
   if (tvProfile && tvProfile.connectedToGateway === false) {
     reason = "TV_OFFLINE";
@@ -547,7 +562,7 @@ export async function findReadyPairedPhone({
   );
 
   const layer1Count = onlineByDeviceId.size;
-  const hasReadyPhone = () => Array.from(onlineByDeviceId.values()).some((p) => p.engineReady);
+  const hasReadyPhone = () => Array.from(onlineByDeviceId.values()).some(isReadyRelay);
 
   // Layer 0 (fallback fast path): Local Node UDP v2 broadcast probe when no ready phone yet.
   let udpCount = 0;
@@ -608,7 +623,7 @@ export async function findReadyPairedPhone({
   const elapsedMs = Math.max(0, Date.now() - startedAt);
   const result = {
     // Bug #4 fix: never select a phone whose torrent engine is not ready.
-    selected: online.find((p) => p.engineReady === true) || null,
+    selected: online.find(isReadyRelay) || null,
     online,
     scannedSubnet,
     elapsedMs,
@@ -762,7 +777,7 @@ export async function diagnoseLanDiscovery(options = {}) {
   return result.diagnostics || {
     reason: result.selected ? "OK" : "NO_PHONES_FOUND",
     onlineCount: result.online?.length || 0,
-    readyCount: result.online?.filter((p) => p.engineReady).length || 0,
+    readyCount: result.online?.filter(isReadyRelay).length || 0,
     elapsedMs: result.elapsedMs || 0
   };
 }

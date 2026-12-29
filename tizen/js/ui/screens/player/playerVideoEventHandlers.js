@@ -84,6 +84,7 @@ export function createPlayerVideoEventHandlers(video, isTizenAvPlayPlayback) {
     }
     const mountToken = this.playerMountToken;
     const errorPlaybackUrl = this.activePlaybackUrl;
+    internals.RelaySelfHealer?.rejectPlayback?.(errorPlaybackUrl);
     this.seekLoading = false;
     this.bufferingActive = false;
     this.seekLoadingBaselineSeconds = null;
@@ -177,6 +178,7 @@ export function createPlayerVideoEventHandlers(video, isTizenAvPlayPlayback) {
       typeof internals.RelayPlaybackCoordinator?.tryFailoverOnDisconnect === "function"
     ) {
       this.relayFailoverInFlight = true;
+      const stillCurrent = () => this.isActiveMountToken(mountToken) && this.activePlaybackUrl === errorPlaybackUrl;
       const liveSeconds = Number(this.getPlaybackCurrentSeconds?.() || 0);
       const seekTimeoutTargetSeconds =
         eventDetail?.seekTimeout && Number.isFinite(Number(eventDetail?.seekTargetMs)) && Number(eventDetail.seekTargetMs) > 0
@@ -202,7 +204,7 @@ export function createPlayerVideoEventHandlers(video, isTizenAvPlayPlayback) {
           typeof internals.RelayPlaybackCoordinator?.checkActivePhoneHealth === "function"
             ? await internals.RelayPlaybackCoordinator.checkActivePhoneHealth(currentSourceCandidate).catch(() => false)
             : false;
-        if (!this.isActiveMountToken(mountToken)) {
+        if (!stillCurrent()) {
           return;
         }
         const decision =
@@ -255,11 +257,12 @@ export function createPlayerVideoEventHandlers(video, isTizenAvPlayPlayback) {
             { skipHealthCheck: Boolean(decision.skipPrimaryHealthCheck) }
           );
           const failoverSucceeded = failover?.status === "failover" && Boolean(failover.stream?.url);
-          internals.RelaySelfHealer?.recordFailoverOutcome?.({ succeeded: failoverSucceeded });
-          if (!this.isActiveMountToken(mountToken)) {
+          if (!stillCurrent() || failover?.reason === "superseded") {
             return;
           }
+          if (!failoverSucceeded) internals.RelaySelfHealer?.recordFailoverOutcome?.({ succeeded: false });
           if (failoverSucceeded) {
+            internals.RelaySelfHealer?.awaitPlayback?.(failover.stream.url, failover.resumeSeconds);
             resumeOnStream(failover.stream, failover.stream.url, failover.resumeSeconds);
             return;
           }
@@ -271,7 +274,7 @@ export function createPlayerVideoEventHandlers(video, isTizenAvPlayPlayback) {
               typeof internals.RelayPlaybackCoordinator?.reconnectSamePhone === "function"
                 ? await internals.RelayPlaybackCoordinator.reconnectSamePhone(currentSourceCandidate, resumeSeconds).catch(() => null)
                 : null;
-            if (!this.isActiveMountToken(mountToken)) {
+            if (!stillCurrent() || refreshed?.reason === "superseded") {
               return;
             }
             const targetStream = refreshed?.status === "reconnected" && refreshed.stream?.url ? refreshed.stream : currentSourceCandidate;
@@ -288,7 +291,7 @@ export function createPlayerVideoEventHandlers(video, isTizenAvPlayPlayback) {
             typeof internals.RelayPlaybackCoordinator?.reconnectSamePhone === "function"
               ? await internals.RelayPlaybackCoordinator.reconnectSamePhone(currentSourceCandidate, resumeSeconds).catch(() => null)
               : null;
-          if (!this.isActiveMountToken(mountToken)) {
+          if (!stillCurrent() || refreshed?.reason === "superseded") {
             return;
           }
           if (refreshed?.status === "reconnected" && refreshed.stream?.url) {
@@ -315,11 +318,12 @@ export function createPlayerVideoEventHandlers(video, isTizenAvPlayPlayback) {
               { skipHealthCheck: Boolean(failoverDecision.skipPrimaryHealthCheck) }
             );
             const failoverSucceeded = failover?.status === "failover" && Boolean(failover.stream?.url);
-            internals.RelaySelfHealer?.recordFailoverOutcome?.({ succeeded: failoverSucceeded });
-            if (!this.isActiveMountToken(mountToken)) {
+            if (!stillCurrent() || failover?.reason === "superseded") {
               return;
             }
+            if (!failoverSucceeded) internals.RelaySelfHealer?.recordFailoverOutcome?.({ succeeded: false });
             if (failoverSucceeded) {
+              internals.RelaySelfHealer?.awaitPlayback?.(failover.stream.url, failover.resumeSeconds);
               resumeOnStream(failover.stream, failover.stream.url, failover.resumeSeconds);
               return;
             }
@@ -330,6 +334,8 @@ export function createPlayerVideoEventHandlers(video, isTizenAvPlayPlayback) {
           }
         }
       } catch (_) {
+        if (!stillCurrent()) return;
+        internals.RelaySelfHealer?.recordFailoverOutcome?.({ succeeded: false });
       } finally {
         this.relayFailoverInFlight = false;
       }

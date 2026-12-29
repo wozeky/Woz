@@ -234,7 +234,7 @@ function buildRelayResolvedStream(stream, phone, prepared, infoHash, fallbackFil
       ? originalFilename
       : preparedFilename || originalFilename;
   const resolvedSessionId = String(prepared?.sessionId || sessionId || "").trim();
-  const resolvedFileId = parseOptionalInt(prepared?.fileId ?? prepared?.activeFileId, { min: 1, fallback: -1 });
+  const resolvedFileId = preparedFileId(prepared);
   const season = parseOptionalInt(meta.season ?? stream.tizenP2p?.season ?? stream.raw?.tizenP2p?.season, { min: 0, fallback: null });
   const episode = parseOptionalInt(meta.episode ?? stream.tizenP2p?.episode ?? stream.raw?.tizenP2p?.episode, { min: 1, fallback: null });
   const hintFilename = String(meta.hintFilename || stream.tizenP2p?.hintFilename || getHintFilename(stream) || "").trim();
@@ -296,8 +296,38 @@ function buildRelayResolvedStream(stream, phone, prepared, infoHash, fallbackFil
   };
 }
 
+function preparedFileId(prepared) {
+  for (const value of [prepared?.torrServerFileId, prepared?.fileId, prepared?.activeFileId]) {
+    const id = parseOptionalInt(value, { min: 1 });
+    if (id !== null) return id;
+  }
+  return -1;
+}
+
+function eligiblePhone(phone, excluded = "") {
+  return Boolean(phone?.deviceId && phone.deviceId !== excluded && phone.engineReady !== false &&
+    !isCriticalThermalState(phone.thermalStatus) && !isCriticalThermalState(phone.status?.thermalStatus));
+}
+
 export function createRelayPlaybackCoordinator() {
   let activeSession = null;
+  let intent = 0;
+
+  function resetStandby() {
+    standbyPhone = null;
+    lastStandbyPingAt = 0;
+    prewarmInFlight = null;
+  }
+
+  function staleRequest(operation, phone, hash, sessionId, deps) {
+    if (operation === intent) return false;
+    // Never drop by hash alone. A newer prepare may own another episode on this phone.
+    if (sessionId && sessionId !== activeSession?.sessionId) {
+      const drop = deps.dropTorrent || dropTorrent;
+      void drop(phone, hash, { sessionId, fetchImpl: deps.fetchImpl }).catch(() => null);
+    }
+    return true;
+  }
   let lastLanSpeedResult = null;
   let lastPhoneStatus = null;
   let lastTorrentStat = null;
@@ -314,6 +344,8 @@ export function createRelayPlaybackCoordinator() {
   let lastManualStallKey = "";
 
   function resetSessionTelemetry() {
+    resetStandby();
+    lastPhoneStatus = null;
     lastTorrentStat = null;
     lastPlaybackRisks = [];
     lastThermalRecordedKey = "";
@@ -338,6 +370,7 @@ export function createRelayPlaybackCoordinator() {
   }
 
   async function isPhoneHealthy(phone, { pingImpl = pingPhone, statusImpl = getStatus, fetchImpl } = {}) {
+    const owner = activeSession;
     if (!phone || !phone.lastIp) {
       return false;
     }
@@ -350,17 +383,17 @@ export function createRelayPlaybackCoordinator() {
         return false;
       }
       // Bug #4 fix: a phone whose engine is not ready must never be treated as healthy.
-      if (ping.engineReady === false) {
+      if (ping.engineReady === false || isCriticalThermalState(ping.thermalStatus)) {
         return false;
       }
       if (phone.token && typeof statusImpl === "function") {
         try {
           const status = await statusImpl(phone, { timeoutMs: 2000, fetchImpl });
-          lastPhoneStatus = status;
-          if (activeSession && activeSession.phone?.deviceId === phone.deviceId) {
+          if (owner && owner === activeSession && owner.phone?.deviceId === phone.deviceId) {
+            lastPhoneStatus = status;
             activeSession.lastStatus = status;
           }
-          if (status && status.engineReady === false) {
+          if (status && (status.engineReady === false || isCriticalThermalState(status.thermalStatus))) {
             return false;
           }
         } catch (_) {
@@ -385,9 +418,11 @@ export function createRelayPlaybackCoordinator() {
     const settings = store && typeof store.get === "function" ? store.get() : {};
     // Bug #14 fix: never ping standby phones when auto failover is disabled.
     if (!settings?.autoFailoverEnabled) {
-      standbyPhone = null;
+      resetStandby();
+      clearPrewarmState({ drop: true, fetchImpl: deps.fetchImpl });
       return null;
     }
+    const owner = activeSession;
     const now = Date.now();
     if (now - lastStandbyPingAt < STANDBY_PING_INTERVAL_MS) {
       return standbyPhone;
@@ -406,6 +441,7 @@ export function createRelayPlaybackCoordinator() {
           timeoutMs: 900,
           fetchImpl: deps.fetchImpl
         });
+        if (owner !== activeSession) return null;
         // Bug #21 fix: never select an already-overheating standby phone.
         if (
           ping?.deviceId === candidate.deviceId &&
@@ -422,7 +458,7 @@ export function createRelayPlaybackCoordinator() {
         }
       } catch (_) {}
     }
-    standbyPhone = null;
+    if (owner === activeSession) standbyPhone = null;
     return null;
   }
 
@@ -434,7 +470,7 @@ export function createRelayPlaybackCoordinator() {
       return false;
     }
     // Bug #15 fix: prevent concurrent duplicate prewarm requests.
-    if (!activeSession || !standbyPhone || prewarmedState || prewarmInFlight) {
+    if (!activeSession || !eligiblePhone(standbyPhone, activeSession.phone.deviceId) || prewarmedState || prewarmInFlight) {
       return false;
     }
     const thermalFromStat = String(stat?.thermalStatus || "").toUpperCase();
@@ -451,7 +487,10 @@ export function createRelayPlaybackCoordinator() {
       Number(stat?.predictedStallSec) >= 0 &&
       Number(stat?.predictedStallSec) <= 8 &&
       Number(stat?.activePeers) === 0;
-    if (!criticalThermal && !imminentStallZeroPeers) {
+    const severe = thermalFromStat === "SEVERE" || thermalFromStatus === "SEVERE";
+    const fallingBehind = stat?.runwayMeasured && stat?.predictedStallSec >= 0 &&
+      stat.predictedStallSec <= 8 && stat.runwaySec < 6 && stat.headOfLineBlocked;
+    if (!criticalThermal && !severe && !imminentStallZeroPeers && !fallingBehind) {
       return false;
     }
 
@@ -476,6 +515,7 @@ export function createRelayPlaybackCoordinator() {
           targetStandby,
           {
             infoHash: targetHash,
+            playbackFraction: activeSession.playbackFraction ?? null,
             magnetUri,
             trackers,
             fileIdx: targetFileIdx,
@@ -486,10 +526,10 @@ export function createRelayPlaybackCoordinator() {
             sessionId,
             preload: true
           },
-          { timeoutMs: 12000, fetchImpl: deps.fetchImpl }
+          { timeoutMs: 18000, fetchImpl: deps.fetchImpl }
         );
         const stillCurrent =
-          gen === prewarmGeneration &&
+          gen === prewarmGeneration && store.get()?.autoFailoverEnabled &&
           activeSession &&
           activeSession.infoHash === targetHash &&
           activeSession.fileIdx === targetFileIdx &&
@@ -534,6 +574,12 @@ export function createRelayPlaybackCoordinator() {
     isTorrentStream,
     isDirectHttpOrHlsStream,
 
+    updatePlaybackPosition(url, position, duration) {
+      if (!activeSession || url !== activeSession.playbackUrl) return;
+      activeSession.playbackFraction = Number.isFinite(duration) && duration > 0 &&
+        Number.isFinite(position) && position > 0 && position < duration ? position / duration : null;
+    },
+
     getActiveSession() {
       return activeSession ? { ...activeSession, phone: { ...activeSession.phone } } : null;
     },
@@ -543,6 +589,7 @@ export function createRelayPlaybackCoordinator() {
     },
 
     clearActiveSession() {
+      intent += 1;
       activeSession = null;
       resetSessionTelemetry();
       clearPrewarmState({ drop: false });
@@ -567,7 +614,7 @@ export function createRelayPlaybackCoordinator() {
     },
 
     getLastPhoneStatus() {
-      return lastPhoneStatus;
+      return activeSession?.lastStatus || lastPhoneStatus;
     },
 
     getLastTorrentStat() {
@@ -618,7 +665,7 @@ export function createRelayPlaybackCoordinator() {
         }
         // Bug #13 fix: discard late stat responses after switching movies or episodes.
         if (
-          !activeSession ||
+          activeSession !== sessionSnapshot ||
           activeSession.sessionId !== sessionSnapshot.sessionId ||
           activeSession.infoHash !== sessionSnapshot.infoHash ||
           activeSession.fileIdx !== sessionSnapshot.fileIdx
@@ -655,8 +702,10 @@ export function createRelayPlaybackCoordinator() {
           cacheCapacityBytes: Number(stat.cacheCapacityBytes ?? 0) || 0,
           contiguousAheadBytes: Number(stat.contiguousAheadBytes ?? 0) || 0,
           contiguousAheadPieces: Number(stat.contiguousAheadPieces ?? 0) || 0,
+          sampledAt: Date.now(),
+          runwayMeasured: stat.runwayMeasured === true,
           runwaySec: Number(stat.runwaySec ?? 0) || 0,
-          predictedStallSec: Number.isFinite(Number(stat.predictedStallSec)) ? Number(stat.predictedStallSec) : -1,
+          predictedStallSec: stat.predictedStallSec != null && Number.isFinite(Number(stat.predictedStallSec)) ? Number(stat.predictedStallSec) : -1,
           headOfLineBlocked: Boolean(stat.headOfLineBlocked),
           wastedChunkRatio: Number(stat.wastedChunkRatio ?? 0) || 0,
           estimatedBitrateMbps: Number(stat.estimatedBitrateMbps ?? 0) || 0,
@@ -694,7 +743,7 @@ export function createRelayPlaybackCoordinator() {
         }
         // Lightweight background warm standby check + predictive pre-warm only on critical signals
         void maybeCheckStandby({ store, pingPhone: pingImpl, fetchImpl })
-          .then(() => maybePrewarmBackup(mapped, { prepareTorrent: prepareImpl, fetchImpl, store }))
+          .then(() => activeSession === sessionSnapshot && maybePrewarmBackup(mapped, { prepareTorrent: prepareImpl, fetchImpl, store }))
           .catch(() => null);
         return { ...mapped };
       } catch (_) {
@@ -762,6 +811,7 @@ export function createRelayPlaybackCoordinator() {
     },
 
     async resolveTorrentStream(stream = {}, context = {}, deps = {}) {
+      const operation = ++intent;
       if (isDirectHttpOrHlsStream(stream)) {
         return { action: "passthrough", stream };
       }
@@ -822,6 +872,7 @@ export function createRelayPlaybackCoordinator() {
       const seenIds = new Set();
       if (activeSession?.phone) {
         const pinnedHealthy = await isPhoneHealthy(activeSession.phone, { pingImpl, statusImpl, fetchImpl });
+        if (operation !== intent) return { action: "error", detail: "Superseded playback request" };
         if (pinnedHealthy) {
           candidatePhones.push(activeSession.phone);
           seenIds.add(activeSession.phone.deviceId);
@@ -837,11 +888,12 @@ export function createRelayPlaybackCoordinator() {
           pingImpl,
           statusImpl
         });
+        if (operation !== intent) return { action: "error", detail: "Superseded playback request" };
         discoveredOnline = Array.isArray(discovery?.online) && discovery.online.length
           ? discovery.online
           : (discovery?.selected ? [discovery.selected] : []);
         discoveredOnline.forEach((p) => {
-          if (p?.deviceId && !seenIds.has(p.deviceId) && p.engineReady !== false) {
+          if (eligiblePhone(p) && !seenIds.has(p.deviceId)) {
             seenIds.add(p.deviceId);
             candidatePhones.push(p);
           }
@@ -865,6 +917,7 @@ export function createRelayPlaybackCoordinator() {
         const prepStart = Date.now();
         let retriedMetadata = false;
         while (true) {
+          if (operation !== intent) return { action: "error", detail: "Superseded playback request" };
           try {
             const prepared = await prepareImpl(
               selectedPhone,
@@ -883,6 +936,9 @@ export function createRelayPlaybackCoordinator() {
               { fetchImpl }
             );
 
+            if (staleRequest(operation, selectedPhone, infoHash, sessionId, deps)) {
+              return { action: "error", detail: "Superseded playback request" };
+            }
             const streamUrl = String(prepared?.streamUrl || prepared?.playbackUrl || "").trim();
             if (!streamUrl) {
               lastErrorMsg = "Relay phone did not return a playback stream URL";
@@ -907,8 +963,9 @@ export function createRelayPlaybackCoordinator() {
               magnetUri,
               trackers
             });
-            const resolvedFileId = parseOptionalInt(prepared?.fileId ?? prepared?.activeFileId, { min: 1, fallback: -1 });
-            if (activeSession && !switchingContent) {
+            const resolvedFileId = preparedFileId(prepared);
+            resetSessionTelemetry();
+            if (activeSession) {
               clearPrewarmState({ drop: true, fetchImpl });
             }
             activeSession = {
@@ -926,7 +983,7 @@ export function createRelayPlaybackCoordinator() {
               streamToken: extractStreamToken(resolvedStream.url),
               playbackUrl: resolvedStream.url,
               startedAt: Date.now(),
-              lastStatus: selectedPhone.status || lastPhoneStatus || null
+              lastStatus: selectedPhone.status || null
             };
 
             return {
@@ -940,6 +997,7 @@ export function createRelayPlaybackCoordinator() {
               }
             };
           } catch (error) {
+            if (operation !== intent) return { action: "error", detail: "Superseded playback request" };
             // Bug #8 fix: retry once when relay reports 503 METADATA_TIMEOUT before failing over.
             if (!retriedMetadata && error?.status === 503 && error?.serverCode === "METADATA_TIMEOUT") {
               retriedMetadata = true;
@@ -963,9 +1021,10 @@ export function createRelayPlaybackCoordinator() {
                   pingImpl,
                   statusImpl
                 });
+                if (operation !== intent) return { action: "error", detail: "Superseded playback request" };
                 const more = Array.isArray(extra?.online) ? extra.online : (extra?.selected ? [extra.selected] : []);
                 more.forEach((p) => {
-                  if (p?.deviceId && !seenIds.has(p.deviceId) && p.engineReady !== false) {
+                  if (eligiblePhone(p) && !seenIds.has(p.deviceId)) {
                     seenIds.add(p.deviceId);
                     candidatePhones.push(p);
                   }
@@ -1000,6 +1059,12 @@ export function createRelayPlaybackCoordinator() {
       const fetchImpl = deps.fetchImpl;
 
       const currentDeviceId = String(p2p.relayDeviceId || activeSession?.phone?.deviceId || "").trim();
+      if (activeSession && (activeSession.phone.deviceId !== currentDeviceId ||
+          (p2p.sessionId && p2p.sessionId !== activeSession.sessionId) ||
+          (p2p.infoHash && normalizeInfoHash(p2p.infoHash) !== activeSession.infoHash))) {
+        return { status: "unavailable", reason: "superseded" };
+      }
+      const operation = ++intent;
       const currentPhone =
         activeSession?.phone?.deviceId === currentDeviceId
           ? activeSession.phone
@@ -1009,6 +1074,7 @@ export function createRelayPlaybackCoordinator() {
       // Double-probe verification to avoid flapping on a single dropped Wi-Fi packet
       if (currentPhone && !deps.skipHealthCheck) {
         const definitelyDisconnected = await verifyPhoneDisconnected(currentPhone, { pingImpl, statusImpl, fetchImpl });
+        if (operation !== intent) return { status: "unavailable", reason: "superseded" };
         if (!definitelyDisconnected) {
           return { status: "unavailable", reason: "primary_still_healthy" };
         }
@@ -1028,6 +1094,22 @@ export function createRelayPlaybackCoordinator() {
       const hintFilename = String(p2p.hintFilename || (sameSessionHash ? activeSession.hintFilename : "") || getHintFilename(streamCandidate) || "").trim();
       const title = String(streamCandidate.title || streamCandidate.name || (sameSessionHash ? activeSession.title : "") || "").trim();
 
+      if (prewarmedState) {
+        const warm = prewarmedState;
+        let usable = eligiblePhone(warm.phone, currentDeviceId) &&
+          settings.pairedPhones?.some((entry) => entry.deviceId === warm.phone.deviceId);
+        if (usable) {
+          try {
+            const ping = await pingImpl(warm.phone.lastIp, warm.phone.port || DEFAULT_RELAY_PORT, { timeoutMs: 900, fetchImpl });
+            usable = ping?.deviceId === warm.phone.deviceId && eligiblePhone(ping, currentDeviceId);
+          } catch (_) {
+            usable = false;
+          }
+        }
+        if (operation !== intent) return { status: "unavailable", reason: "superseded" };
+        if (!usable && prewarmedState === warm) clearPrewarmState({ drop: true, fetchImpl });
+      }
+
       // Bugs #5 & #6 fix: reuse pre-warmed backup only when both infoHash and fileIdx match.
       if (
         prewarmedState?.phone &&
@@ -1045,7 +1127,7 @@ export function createRelayPlaybackCoordinator() {
           magnetUri,
           trackers: finalTrackers
         });
-        const resolvedFileId = parseOptionalInt(readyWarm.prepared?.fileId ?? readyWarm.prepared?.activeFileId, { min: 1, fallback: -1 });
+        const resolvedFileId = preparedFileId(readyWarm.prepared);
         activeSession = {
           phone: { ...readyWarm.phone },
           infoHash: resolvedStream.infoHash,
@@ -1081,18 +1163,19 @@ export function createRelayPlaybackCoordinator() {
         pingImpl,
         statusImpl
       });
+      if (operation !== intent) return { status: "unavailable", reason: "superseded" };
       // Bug #17 fix: cascade through ALL ready backup phones instead of stopping at the first failure.
       const backups = [];
       const seenBackupIds = new Set();
       const rawCandidates = Array.isArray(discovery?.online) && discovery.online.length
         ? discovery.online
         : (discovery?.selected ? [discovery.selected] : []);
-      if (discovery?.selected?.deviceId && discovery.selected.engineReady !== false) {
+      if (eligiblePhone(discovery?.selected, currentDeviceId)) {
         seenBackupIds.add(discovery.selected.deviceId);
         backups.push(discovery.selected);
       }
       rawCandidates.forEach((p) => {
-        if (p?.deviceId && !seenBackupIds.has(p.deviceId) && p.engineReady !== false) {
+        if (eligiblePhone(p, currentDeviceId) && !seenBackupIds.has(p.deviceId)) {
           seenBackupIds.add(p.deviceId);
           backups.push(p);
         }
@@ -1102,6 +1185,7 @@ export function createRelayPlaybackCoordinator() {
       }
 
       for (const backupPhone of backups) {
+        if (operation !== intent) return { status: "unavailable", reason: "superseded" };
         const sessionId = generateSessionId();
         try {
           const prepared = await prepareImpl(
@@ -1120,6 +1204,9 @@ export function createRelayPlaybackCoordinator() {
             },
             { fetchImpl }
           );
+          if (staleRequest(operation, backupPhone, infoHash, sessionId, deps)) {
+            return { status: "unavailable", reason: "superseded" };
+          }
           const streamUrl = String(prepared?.streamUrl || prepared?.playbackUrl || "").trim();
           if (!streamUrl) {
             if (perfStore?.recordPrepareResult) {
@@ -1137,7 +1224,7 @@ export function createRelayPlaybackCoordinator() {
             magnetUri,
             trackers: finalTrackers
           });
-          const resolvedFileId = parseOptionalInt(prepared?.fileId ?? prepared?.activeFileId, { min: 1, fallback: -1 });
+          const resolvedFileId = preparedFileId(prepared);
           activeSession = {
             phone: { ...backupPhone },
             infoHash: resolvedStream.infoHash,
@@ -1153,7 +1240,7 @@ export function createRelayPlaybackCoordinator() {
             streamToken: extractStreamToken(resolvedStream.url),
             playbackUrl: resolvedStream.url,
             startedAt: Date.now(),
-            lastStatus: backupPhone.status || lastPhoneStatus || null
+            lastStatus: backupPhone.status || null
           };
 
           return {
@@ -1164,6 +1251,7 @@ export function createRelayPlaybackCoordinator() {
             toDeviceName: String(backupPhone.name || backupPhone.deviceId)
           };
         } catch (_) {
+          if (operation !== intent) return { status: "unavailable", reason: "superseded" };
           if (perfStore?.recordPrepareResult) {
             perfStore.recordPrepareResult(backupPhone.deviceId, { ok: false });
           }
@@ -1200,6 +1288,12 @@ export function createRelayPlaybackCoordinator() {
         return { status: "unavailable" };
       }
       const currentDeviceId = String(p2p.relayDeviceId || activeSession?.phone?.deviceId || "").trim();
+      if (activeSession && (activeSession.phone.deviceId !== currentDeviceId ||
+          (p2p.sessionId && p2p.sessionId !== activeSession.sessionId) ||
+          (p2p.infoHash && normalizeInfoHash(p2p.infoHash) !== activeSession.infoHash))) {
+        return { status: "unavailable", reason: "superseded" };
+      }
+      const operation = ++intent;
       const currentPhone =
         activeSession?.phone?.deviceId === currentDeviceId
           ? activeSession.phone
@@ -1212,6 +1306,7 @@ export function createRelayPlaybackCoordinator() {
         statusImpl: deps.getStatus || getStatus,
         fetchImpl: deps.fetchImpl
       });
+      if (operation !== intent) return { status: "unavailable", reason: "superseded" };
       if (!healthy) {
         return { status: "unavailable", reason: "phone_unhealthy" };
       }
@@ -1232,7 +1327,7 @@ export function createRelayPlaybackCoordinator() {
         return { status: "unavailable" };
       }
       const prepareImpl = deps.prepareTorrent || prepareTorrent;
-      const sessionId = (sameSessionHash && activeSession?.sessionId) || p2p.sessionId || generateSessionId();
+      const sessionId = generateSessionId();
       try {
         const prepared = await prepareImpl(
           currentPhone,
@@ -1250,6 +1345,11 @@ export function createRelayPlaybackCoordinator() {
           },
           { timeoutMs: 15000, fetchImpl: deps.fetchImpl }
         );
+        if (staleRequest(operation, currentPhone, infoHash, sessionId, deps)) {
+          return { status: "unavailable", reason: "superseded" };
+        }
+        clearPrewarmState({ drop: true, fetchImpl: deps.fetchImpl });
+        resetSessionTelemetry();
         const streamUrl = String(prepared?.streamUrl || prepared?.playbackUrl || "").trim();
         if (!streamUrl) {
           return { status: "unavailable" };
@@ -1261,7 +1361,7 @@ export function createRelayPlaybackCoordinator() {
           magnetUri,
           trackers: finalTrackers
         });
-        const resolvedFileId = parseOptionalInt(prepared?.fileId ?? prepared?.activeFileId, { min: 1, fallback: -1 });
+        const resolvedFileId = preparedFileId(prepared);
         activeSession = {
           phone: { ...currentPhone },
           infoHash: resolvedStream.infoHash,
@@ -1285,6 +1385,7 @@ export function createRelayPlaybackCoordinator() {
           resumeSeconds: Math.max(0, Number(currentSeconds) || 0)
         };
       } catch (_) {
+        if (operation !== intent) return { status: "unavailable", reason: "superseded" };
         return { status: "unavailable" };
       }
     },
@@ -1292,12 +1393,14 @@ export function createRelayPlaybackCoordinator() {
     async releaseActiveTorrent(infoHash = "", deps = {}) {
       const targetHash = normalizeInfoHash(infoHash || activeSession?.infoHash || "");
       if (!activeSession || !activeSession.phone) {
+        intent += 1;
         clearPrewarmState({ drop: true, fetchImpl: deps.fetchImpl });
         return { status: "noop" };
       }
       if (targetHash && activeSession.infoHash && targetHash !== activeSession.infoHash) {
         return { status: "noop" };
       }
+      intent += 1;
       const sessionToDrop = activeSession;
       activeSession = null;
       resetSessionTelemetry();

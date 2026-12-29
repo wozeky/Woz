@@ -464,11 +464,15 @@ class RelayGatewayServerTest {
             )
             val streamA = prepA.getString("streamUrl")
 
+            assertEquals(prepA.getInt("torrServerFileId"), prepA.getInt("fileId"))
             // Sequential reads + HEAD must NOT count as seeks (Bug #23)
             assertEquals(200, httpRequest("HEAD", streamA).code)
             assertEquals(206, httpRequest("GET", streamA, headers = mapOf("Range" to "bytes=0-4095")).code)
             assertEquals(206, httpRequest("GET", streamA, headers = mapOf("Range" to "bytes=4096-8191")).code)
 
+            val deadline = System.nanoTime() + 2_000_000_000L
+            while (gw.trackedStreamCount() > 0 && System.nanoTime() < deadline) Thread.sleep(5)
+            assertEquals(0, gw.trackedStreamCount())
             val statABeforeSeek = JSONObject(
                 httpRequest("GET", "$base/api/v1/torrents/stat?hash=$testHash&fileId=1", headers = mapOf("X-Nuvio-Token" to token)).bodyString()
             )
@@ -665,6 +669,35 @@ class RelayGatewayServerTest {
         tracker.recordBytesDelivered(h, fileId = 1, requestSeq = seq3, startByte = 20_000_000L, bytesDelivered = 1_000_000L)
         tracker.recordRangeRequest(h, fileId = 1, rangeHeader = "bytes=21000000-", isHead = false)
         assertEquals(1L, tracker.snapshot(h).seekCount)
+    }
+
+    @Test
+    fun rangeMetricsAreScopedToFileWithinSeason() {
+        val t = com.nuviorelay.server.RangeTelemetryTracker()
+        t.recordRangeRequest("season", 1, "bytes=0-99")
+        t.recordTtfb("season", 135, 1)
+        t.recordAbortedStream("season", 1)
+        t.recordRangeRequest("season", 2, "bytes=0-99")
+        assertEquals(135L, t.snapshot("season", 1).ttfbMs)
+        assertEquals(0L, t.snapshot("season", 2).ttfbMs)
+        assertEquals(0L, t.snapshot("season", 2).abortedStreamCount)
+        t.clearHash("season")
+        assertEquals(0L, t.snapshot("season", 1).rangeRequestCount)
+        assertEquals(0L, t.snapshot("season", 2).rangeRequestCount)
+    }
+
+    @Test
+    fun prewarmRangeIsBoundedAndRejectsUnknownPlaybackPosition() {
+        val size = 64L * 1024 * 1024 * 1024
+        val mib = 1024L * 1024
+        for (fraction in listOf(-1.0, 0.0, 1.0, Double.NaN, Double.POSITIVE_INFINITY)) {
+            assertTrue(RelayGatewayServer.prewarmRange(size, fraction) == null)
+        }
+        assertTrue(RelayGatewayServer.prewarmRange(0, 0.5) == null)
+        val window = requireNotNull(RelayGatewayServer.prewarmRange(size, 0.5))
+        assertEquals(size / 2 - mib, window.first)
+        assertEquals(4 * mib, window.last - window.first + 1)
+        assertEquals(size - 1, RelayGatewayServer.prewarmRange(size, 0.9999999)?.last)
     }
 
     private fun buildMinimalMkvProbePayload(codecId: String, channels: Int): ByteArray {

@@ -119,6 +119,11 @@ export function createPlayerScreenMethods32() {
         void this.refreshLoadingOverlayProgress();
       }
       const current = this.getPlaybackCurrentSeconds();
+      if (runSlowTick && this.currentEngineFsStream?.baseUrlKind === "nuvio-relay") {
+        internals.RelayPlaybackCoordinator?.updatePlaybackPosition?.(
+          this.activePlaybackUrl, current, this.getPlaybackDurationSeconds()
+        );
+      }
       this.updateActiveSkipInterval(current);
       this.updateSkipIntroCountdown(Date.now());
       const displayCurrent = this.getPlaybackDisplayCurrentSeconds();

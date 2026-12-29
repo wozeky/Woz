@@ -255,6 +255,12 @@ export function createPlayerVideoLifecycleHandlers(video, isTizenAvPlayPlayback)
     }
     this.markPlaybackProgress();
     this.attemptPendingPlaybackRestore();
+    if (this.currentEngineFsStream?.baseUrlKind === "nuvio-relay") {
+      internals.RelaySelfHealer?.observePlayback?.(
+        this.activePlaybackUrl, this.getPlaybackCurrentSeconds(),
+        this.hasPresentedPlaybackFrame && !this.seekLoading && !this.bufferingActive && !this.paused
+      );
+    }
     this.renderWebOsEmbeddedTextSubtitleAtCurrentTime();
     this.refreshWebOsEmbeddedHtmlSubtitleOverlayIfNeeded();
     this.renderHtmlSubtitleOverlayAtCurrentTime();

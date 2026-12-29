@@ -459,11 +459,12 @@ class RelayForegroundService : Service() {
                             val activeFile = activeFileId?.let { id -> primaryTorrent.files.firstOrNull { it.id == id } }
                                 ?: com.nuviorelay.engine.TorrServerClient.pickBestVideoFile(primaryTorrent.files)
                             val cachedProbe = activeFileId?.let { gw.getCachedProbe(normHash, it) }
-                            val rtForPrimary = gw.rangeTelemetry.snapshot(normHash)
+                            val rtForPrimary = gw.rangeTelemetry.snapshot(normHash, activeFile?.id)
                             primaryRtSnap = rtForPrimary
                             val snap = gw.healthEngine.recordAndEvaluate(
                                 StreamSampleInput(
                                     hash = normHash,
+                                    fileId = activeFile?.id ?: -1,
                                     nowMs = System.currentTimeMillis(),
                                     downloadBps = primaryTorrent.downloadSpeedBps,
                                     lanThroughputBps = lanSpeedBps,

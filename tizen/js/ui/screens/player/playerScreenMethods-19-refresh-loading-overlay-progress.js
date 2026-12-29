@@ -30,7 +30,13 @@ export function createPlayerScreenMethods19() {
       const canShowTorrentOverlay = Boolean(
         this.currentEngineFsStream && !this.isExternalFrameMode() && !TorrentSettingsStore.get().hideTorrentStats
       );
+      // Standby preparation and thermal monitoring must work even with the overlay hidden.
       if (!canShowLoadingProgress && !canShowTorrentOverlay) {
+        if (this.currentEngineFsStream?.baseUrlKind === "nuvio-relay" && !this.paused &&
+            this.hasPresentedPlaybackFrame && Date.now() - (this.relayBackgroundPollAt || 0) >= 5000) {
+          this.relayBackgroundPollAt = Date.now();
+          void internals.RelayPlaybackCoordinator?.getActiveTorrentStat?.({ timeoutMs: 2000 });
+        }
         if (this.loadingProgress != null) {
           this.loadingProgress = null;
           this.loadingLogoFillTarget = 0;
@@ -50,7 +56,9 @@ export function createPlayerScreenMethods19() {
 
       this.loadingProgressRefreshInFlight = true;
       try {
+        const source = this.activePlaybackUrl;
         const stats = await this.fetchCurrentEngineFsStats({ timeoutMs: 1200 });
+        if (source !== this.activePlaybackUrl) return;
         if (!this.currentEngineFsStream || this.isExternalFrameMode() || this.isStartupErrorVisible()) {
           if (this.loadingProgress != null) {
             this.loadingProgress = null;

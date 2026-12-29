@@ -11,6 +11,17 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class StreamHealthEngineTest {
+    @Test
+    fun aDifferentEpisodeDoesNotInheritThroughputHistory() {
+        val engine = StreamHealthEngine()
+        val sample = StreamSampleInput(hash = "season", fileId = 1, nowMs = 1000L, downloadBps = 10000000L)
+        engine.recordAndEvaluate(sample)
+        val next = engine.recordAndEvaluate(sample.copy(fileId = 2, nowMs = 2000L, downloadBps = 0L))
+        assertEquals(0.0, next.ewmaFastDlBps, 0.0)
+        engine.clearHash("season")
+        assertEquals(0.0, engine.recordAndEvaluate(sample.copy(downloadBps = 0L)).ewmaFastDlBps, 0.0)
+    }
+
 
     @Test
     fun dualEwmaAndMpcLowerBoundTrackSpeedDropsImmediately() {
@@ -107,6 +118,16 @@ class StreamHealthEngineTest {
         )
         assertTrue(snap.predictedStallSec in 1.0..15.0)
         assertEquals(RootCause.TORRENT_SWARM_STARVED, snap.diagnosis.cause)
+    }
+
+    @Test
+    fun adaptiveCacheBudgetsSecondsWithoutCrossingMemoryCeilings() {
+        val fast = StreamHealthEngine.recommendAutoSettings(4096, 80.0, "OK")
+        val slow = StreamHealthEngine.recommendAutoSettings(4096, 12.0, "OK")
+        assertEquals(384, fast.cacheMb)
+        assertTrue(slow.cacheMb < fast.cacheMb)
+        assertTrue(fast.preloadPct in 12..18)
+        assertEquals(192, StreamHealthEngine.recommendAutoSettings(4096, 80.0, "SEVERE").cacheMb)
     }
 
     @Test
