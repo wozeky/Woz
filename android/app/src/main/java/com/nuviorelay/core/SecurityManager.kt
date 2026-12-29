@@ -254,6 +254,36 @@ class StreamTokenRegistry(
         return removed
     }
 
+    fun invalidateByTvAndHash(tvId: String, infoHash: String, excludingSessionId: String? = null): Int {
+        val normalized = infoHash.lowercase(Locale.US).trim()
+        val keepSession = excludingSessionId?.trim().orEmpty()
+        var removed = 0
+        val iter = entries.entries.iterator()
+        while (iter.hasNext()) {
+            val e = iter.next().value
+            val matches = e.tvId == tvId && e.infoHash == normalized
+            val excluded = keepSession.isNotEmpty() && e.sessionId == keepSession
+            if (matches && !excluded) {
+                iter.remove()
+                removed++
+            }
+        }
+        return removed
+    }
+
+    fun activeSessionCountForHash(infoHash: String): Int {
+        pruneExpired()
+        val normalized = infoHash.lowercase(Locale.US).trim()
+        val distinct = HashSet<String>()
+        for (entry in entries.values) {
+            if (entry.infoHash == normalized) {
+                val sid = entry.sessionId.ifEmpty { entry.token }
+                distinct.add("${entry.tvId}:$sid")
+            }
+        }
+        return distinct.size
+    }
+
     fun hasActiveTokensForHash(infoHash: String, excludingTvId: String? = null): Boolean {
         pruneExpired()
         val normalized = infoHash.lowercase(Locale.US).trim()
@@ -714,6 +744,17 @@ class SecurityManager(
 
         fun redactSecrets(text: String): String {
             if (text.isEmpty()) return text
+            val hasCandidate =
+                text.contains("/stream/", ignoreCase = true) ||
+                    text.contains("/announce/", ignoreCase = true) ||
+                    text.contains("token", ignoreCase = true) ||
+                    text.contains("auth", ignoreCase = true) ||
+                    text.contains("pin", ignoreCase = true) ||
+                    text.contains("passkey", ignoreCase = true) ||
+                    text.contains("apikey", ignoreCase = true) ||
+                    text.contains("key=", ignoreCase = true) ||
+                    text.contains("tr=", ignoreCase = true)
+            if (!hasCandidate) return text
             var result = HEADER_TOKEN_REGEX.replace(text) { m ->
                 "${m.groupValues[1]}: [REDACTED]"
             }

@@ -108,19 +108,33 @@ class DiagnosticsCollector(
         }
     }
 
-    fun refreshDeviceStats(): LiveMetrics {
+    private var lastDeviceStatsRefreshMs: Long = 0L
+    private var lastHeadroomReadMs: Long = 0L
+    private var cachedHeadroom: Float = -1f
+
+    fun refreshDeviceStats(force: Boolean = false): LiveMetrics {
         synchronized(lock) {
-            val updated = refreshDeviceStatsLocked(_metrics.value)
+            val updated = refreshDeviceStatsLocked(_metrics.value, force = force)
             _metrics.value = updated
             return updated
         }
     }
 
-    private fun refreshDeviceStatsLocked(current: LiveMetrics): LiveMetrics {
+    private fun refreshDeviceStatsLocked(current: LiveMetrics, force: Boolean = false): LiveMetrics {
         val ctx = context ?: return current
+        val now = System.currentTimeMillis()
+        if (!force && lastDeviceStatsRefreshMs > 0L && now - lastDeviceStatsRefreshMs < DEVICE_STATS_CACHE_MS) {
+            return current
+        }
+        lastDeviceStatsRefreshMs = now
         val battery = readBatteryInfo(ctx)
         val thermal = readThermalStatus(ctx)
-        val headroom = readThermalHeadroom(ctx)
+        val headroom = if (force || lastHeadroomReadMs == 0L || now - lastHeadroomReadMs >= HEADROOM_CACHE_MS) {
+            lastHeadroomReadMs = now
+            readThermalHeadroom(ctx).also { cachedHeadroom = it }
+        } else {
+            cachedHeadroom
+        }
         val exempt = LocalNetworkPermissionHelper.isIgnoringBatteryOptimizations(ctx)
         val runtime = Runtime.getRuntime()
         val appUsedMb = (runtime.totalMemory() - runtime.freeMemory()) / (1024L * 1024L)
@@ -325,5 +339,10 @@ class DiagnosticsCollector(
         }
         file.writeText(content)
         return file
+    }
+
+    companion object {
+        private const val DEVICE_STATS_CACHE_MS = 5_000L
+        private const val HEADROOM_CACHE_MS = 15_000L
     }
 }

@@ -261,18 +261,44 @@ async function fetchWithTimeout(
   }
 }
 
+function parseOptionalInt(value, { min = -Infinity, fallback = null } = {}) {
+  if (value === null || value === undefined) {
+    return fallback;
+  }
+  const text = String(value).trim();
+  if (!text) {
+    return fallback;
+  }
+  const parsed = Number(text);
+  if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < min) {
+    return fallback;
+  }
+  return parsed;
+}
+
 async function parseJsonResponse(response, { token = "", context = "Relay request" } = {}) {
   if (!response || !response.ok) {
     let serverMessage = "";
+    let serverCode = "";
+    let retryAfterSec = 0;
     try {
       const body = await response.json();
       serverMessage = body?.error || body?.message || "";
+      serverCode = String(body?.code || "").trim();
+      retryAfterSec = Number(body?.retryAfterSec) || 0;
     } catch (_) {}
     const suffix = serverMessage ? `: ${serverMessage}` : "";
-    throw createSafeError(`${context} failed with HTTP ${response?.status || 0}${suffix}`, {
+    const err = createSafeError(`${context} failed with HTTP ${response?.status || 0}${suffix}`, {
       status: Number(response?.status || 0),
       token
     });
+    if (serverCode) {
+      err.serverCode = serverCode;
+    }
+    if (retryAfterSec > 0) {
+      err.retryAfterSec = retryAfterSec;
+    }
+    throw err;
   }
   try {
     return await response.json();
@@ -403,9 +429,9 @@ export async function prepareTorrent(
     infoHash: String(infoHash || "").trim().toLowerCase(),
     magnetUri: String(magnetUri || "").trim(),
     trackers: Array.isArray(trackers) ? trackers : [],
-    fileIdx: Number.isFinite(Number(fileIdx)) ? Number(fileIdx) : -1,
-    season: Number.isFinite(Number(season)) ? Number(season) : null,
-    episode: Number.isFinite(Number(episode)) ? Number(episode) : null,
+    fileIdx: parseOptionalInt(fileIdx, { min: 0, fallback: -1 }),
+    season: parseOptionalInt(season, { min: 0, fallback: null }),
+    episode: parseOptionalInt(episode, { min: 1, fallback: null }),
     title: String(title || "").trim(),
     preload: preload !== false
   };
@@ -431,12 +457,14 @@ export async function prepareTorrent(
   );
 }
 
-export async function getTorrentStat(phone = {}, infoHash = "", { timeoutMs = 3000, fetchImpl } = {}) {
+export async function getTorrentStat(phone = {}, infoHash = "", { timeoutMs = 3000, fileId = -1, fetchImpl } = {}) {
   const baseUrl = getPhoneBaseUrl(phone);
   const token = String(phone?.token || "").trim();
   const cleanHash = encodeURIComponent(String(infoHash || "").trim().toLowerCase());
+  const parsedFileId = parseOptionalInt(fileId, { min: 1, fallback: -1 });
+  const fileParam = parsedFileId > 0 ? `&fileId=${encodeURIComponent(String(parsedFileId))}` : "";
   return fetchWithTimeout(
-    `${baseUrl}${API_PREFIX}/torrents/stat?hash=${cleanHash}`,
+    `${baseUrl}${API_PREFIX}/torrents/stat?hash=${cleanHash}${fileParam}`,
     {
       method: "GET",
       cache: "no-cache",
@@ -481,7 +509,7 @@ export async function probeMediaAudio(phone = {}, infoHash = "", fileIdx = -1, {
   const baseUrl = getPhoneBaseUrl(phone);
   const token = String(phone?.token || "").trim();
   const cleanHash = encodeURIComponent(String(infoHash || "").trim().toLowerCase());
-  const cleanIdx = encodeURIComponent(String(Number.isFinite(Number(fileIdx)) ? Number(fileIdx) : -1));
+  const cleanIdx = encodeURIComponent(String(parseOptionalInt(fileIdx, { min: 0, fallback: -1 })));
   return fetchWithTimeout(
     `${baseUrl}${API_PREFIX}/media/probe?hash=${cleanHash}&index=${cleanIdx}`,
     {

@@ -30,8 +30,8 @@ android {
         applicationId = "com.nuviorelay"
         minSdk = 26
         targetSdk = 36
-        versionCode = 201
-        versionName = "2.0.1"
+        versionCode = 202
+        versionName = "2.0.2"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

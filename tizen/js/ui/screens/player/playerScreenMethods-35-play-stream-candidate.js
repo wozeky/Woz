@@ -272,10 +272,18 @@ export function createPlayerScreenMethods35() {
                   ? PlayerController.getAvPlayAudioTracks()
                   : []) ||
                 [];
-              const torrentStat =
+              const resolvedHash = String(result.stream.infoHash || result.stream.tizenP2p?.infoHash || "").trim().toLowerCase();
+              const candidateLastStat =
                 result.stream.tizenP2p?.baseUrlKind === "nuvio-relay" &&
                 typeof internals.RelayPlaybackCoordinator?.getLastTorrentStat === "function"
                   ? internals.RelayPlaybackCoordinator.getLastTorrentStat()
+                  : null;
+              const torrentStat =
+                candidateLastStat &&
+                (!candidateLastStat.infoHash ||
+                  !resolvedHash ||
+                  String(candidateLastStat.infoHash).trim().toLowerCase() === resolvedHash)
+                  ? candidateLastStat
                   : null;
               this.relayRiskWarnings = internals.evaluatePlaybackRisks({
                 stream: streamCandidate,

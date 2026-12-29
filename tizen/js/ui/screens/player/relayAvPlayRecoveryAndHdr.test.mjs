@@ -246,3 +246,91 @@ test("AVPlay switches to first embedded TEXT track before seekTo and restores us
     PlayerController.video = origVideo;
   }
 });
+
+test("Nuvio Relay onError honors skipPrimaryHealthCheck, rolls back failed failover, records stall, and resumes at seekTargetMs", async () => {
+  const origIsTizen = Platform.isTizen;
+  const origEngine = PlayerController.playbackEngine;
+  const origActive = PlayerController.avplayActive;
+  const origStarted = PlayerController.avplayPlaybackStarted;
+  const origCheckHealth = internals.RelayPlaybackCoordinator.checkActivePhoneHealth;
+  const origTryFailover = internals.RelayPlaybackCoordinator.tryFailoverOnDisconnect;
+  const origRecordStall = internals.RelayPlaybackCoordinator.recordPlaybackStall;
+  const origGetStatus = internals.RelayPlaybackCoordinator.getLastPhoneStatus;
+
+  Platform.isTizen = () => true;
+  PlayerController.playbackEngine = "tizen-avplay";
+  PlayerController.avplayActive = true;
+  PlayerController.avplayPlaybackStarted = true;
+  internals.RelaySelfHealer.reset();
+
+  let capturedOpts = null;
+  let capturedResumeSec = -1;
+  let stallRecorded = false;
+  internals.RelayPlaybackCoordinator.checkActivePhoneHealth = async () => true;
+  internals.RelayPlaybackCoordinator.getLastPhoneStatus = () => ({ thermalStatus: "CRITICAL", engineReady: true });
+  internals.RelayPlaybackCoordinator.recordPlaybackStall = () => { stallRecorded = true; return true; };
+  internals.RelayPlaybackCoordinator.tryFailoverOnDisconnect = async (_cand, sec, opts) => {
+    capturedResumeSec = sec;
+    capturedOpts = opts;
+    return { status: "unavailable" };
+  };
+
+  const streamCand = {
+    id: "relay-seek-timeout",
+    url: "http://192.168.1.50:8765/stream/tok1/0123456789abcdef0123456789abcdef01234567/1/Movie.2160p.HDR10.mkv",
+    tizenP2p: { baseUrlKind: "nuvio-relay", relayDeviceId: "phone-1" }
+  };
+  const screen = {
+    playerRouteActive: true,
+    playerMountToken: 9,
+    isActiveMountToken: (t) => t === 9,
+    hasPresentedPlaybackFrame: true,
+    paused: false,
+    streamCandidates: [streamCand],
+    activePlaybackUrl: streamCand.url,
+    currentEngineFsStream: { baseUrlKind: "nuvio-relay", infoHash: "0123456789abcdef0123456789abcdef01234567" },
+    getStreamCandidateByUrl: () => streamCand,
+    getCurrentStreamCandidate: () => streamCand,
+    getPlaybackEventErrorDetail: (detail) => String(detail?.avplayError || ""),
+    isStartupErrorVisible: () => false,
+    getPlaybackCurrentSeconds: () => 0,
+    clearPlaybackStallGuard: () => {},
+    updateLoadingVisibility: () => {},
+    playStreamByUrl: () => {},
+    markPlaybackSourceFailed: () => {},
+    releaseStartupAudioGate: () => {},
+    dismissPauseOverlay: () => {},
+    setControlsVisible: () => {},
+    mediaErrorMessage: () => "Network error",
+    formatPlaybackErrorForSources: (m) => m,
+    renderSourcesPanel: () => {}
+  };
+
+  try {
+    const { onError } = createPlayerVideoEventHandlers.call(screen, { error: null }, () => true);
+    await onError({
+      detail: {
+        playbackEngine: "tizen-avplay",
+        mediaErrorCode: 2,
+        avplayError: "PLAYER_ERROR_SEEK_FAILED (timeout)",
+        seekTimeout: true,
+        seekTargetMs: 185000
+      }
+    });
+
+    assert.equal(stallRecorded, true, "Mid-playback error must record a stall");
+    assert.equal(capturedResumeSec, 185, "Seek timeout with live time 0 must resume at seekTargetMs / 1000");
+    assert.equal(capturedOpts?.skipHealthCheck, true, "Critical thermal must pass skipHealthCheck: true");
+    assert.equal(internals.RelaySelfHealer.getLastDiagnosis().failoverCooldownActive, false, "Failed failover must roll back cooldown");
+  } finally {
+    Platform.isTizen = origIsTizen;
+    PlayerController.playbackEngine = origEngine;
+    PlayerController.avplayActive = origActive;
+    PlayerController.avplayPlaybackStarted = origStarted;
+    internals.RelayPlaybackCoordinator.checkActivePhoneHealth = origCheckHealth;
+    internals.RelayPlaybackCoordinator.tryFailoverOnDisconnect = origTryFailover;
+    internals.RelayPlaybackCoordinator.recordPlaybackStall = origRecordStall;
+    internals.RelayPlaybackCoordinator.getLastPhoneStatus = origGetStatus;
+    internals.RelaySelfHealer.reset();
+  }
+});

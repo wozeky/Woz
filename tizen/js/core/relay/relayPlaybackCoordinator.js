@@ -13,6 +13,27 @@ import { RelaySettingsStore } from "./relaySettingsStore.js";
 
 const STANDBY_PING_INTERVAL_MS = 45000;
 const PREWARM_AUTO_DROP_MS = 25000;
+const MANUAL_STALL_DEBOUNCE_MS = 15000;
+
+function parseOptionalInt(value, { min = -Infinity, fallback = null } = {}) {
+  if (value === null || value === undefined || typeof value === "boolean") {
+    return fallback;
+  }
+  const str = String(value).trim();
+  if (!str) {
+    return fallback;
+  }
+  const num = Number(str);
+  if (!Number.isFinite(num) || !Number.isInteger(num) || num < min) {
+    return fallback;
+  }
+  return num;
+}
+
+function isCriticalThermalState(thermalStatus = "") {
+  const thermal = String(thermalStatus || "").trim().toUpperCase();
+  return thermal === "CRITICAL" || thermal === "EMERGENCY" || thermal === "SHUTDOWN";
+}
 
 function generateSessionId() {
   if (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") {
@@ -60,11 +81,13 @@ function getMagnetUri(stream = {}) {
     stream.url,
     stream.externalUrl,
     stream.clientResolve?.magnetUri,
+    stream.tizenP2p?.magnetUri,
     stream.raw?.torrentMagnetUri,
     stream.raw?.magnetUri,
     stream.raw?.url,
     stream.raw?.externalUrl,
-    stream.raw?.clientResolve?.magnetUri
+    stream.raw?.clientResolve?.magnetUri,
+    stream.raw?.tizenP2p?.magnetUri
   ];
   return (
     candidates.find((value) =>
@@ -105,9 +128,11 @@ function getTrackers(stream = {}, magnetUri = "") {
     stream.announce,
     stream.trackers,
     stream.clientResolve?.sources,
+    stream.tizenP2p?.trackers,
     stream.raw?.sources,
     stream.raw?.announce,
-    stream.raw?.trackers
+    stream.raw?.trackers,
+    stream.raw?.tizenP2p?.trackers
   ];
   lists.forEach((list) => {
     (Array.isArray(list) ? list : []).forEach(add);
@@ -119,6 +144,8 @@ function getHintFilename(stream = {}) {
   return String(
     stream.behaviorHints?.filename ||
       stream.raw?.behaviorHints?.filename ||
+      stream.tizenP2p?.hintFilename ||
+      stream.raw?.tizenP2p?.hintFilename ||
       stream.filename ||
       stream.fileName ||
       ""
@@ -177,13 +204,12 @@ function resolveAbsoluteStreamUrl(rawUrl = "", phone = {}) {
   return `http://${host}:${port}${path}`;
 }
 
-function buildRelayResolvedStream(stream, phone, prepared, infoHash, fallbackFileIdx, sessionId = "") {
+function buildRelayResolvedStream(stream, phone, prepared, infoHash, fallbackFileIdx, sessionId = "", meta = {}) {
   const playbackUrl = resolveAbsoluteStreamUrl(prepared?.streamUrl || prepared?.playbackUrl || "", phone);
-  const resolvedFileIdx = Number.isFinite(Number(prepared?.fileIdx))
-    ? Number(prepared.fileIdx)
-    : Number.isFinite(Number(fallbackFileIdx))
-      ? Number(fallbackFileIdx)
-      : 0;
+  const resolvedFileIdx = parseOptionalInt(prepared?.fileIdx, {
+    min: 0,
+    fallback: parseOptionalInt(fallbackFileIdx, { min: 0, fallback: 0 })
+  });
   const baseUrl = parseBaseUrlFromStreamUrl(playbackUrl, phone);
   const mimeType =
     prepared?.mimeType ||
@@ -196,7 +222,7 @@ function buildRelayResolvedStream(stream, phone, prepared, infoHash, fallbackFil
   const audioProbe = prepared?.audioProbe || prepared?.mediaProbe || null;
   const preparedFilename = String(prepared?.filename || prepared?.fileName || "").trim();
   const originalFilename = String(
-    stream.behaviorHints?.filename || stream.raw?.behaviorHints?.filename || getHintFilename(stream) || ""
+    stream.behaviorHints?.filename || stream.raw?.behaviorHints?.filename || meta.hintFilename || getHintFilename(stream) || ""
   ).trim();
   const isGenericPreparedFilename =
     !preparedFilename ||
@@ -208,6 +234,14 @@ function buildRelayResolvedStream(stream, phone, prepared, infoHash, fallbackFil
       ? originalFilename
       : preparedFilename || originalFilename;
   const resolvedSessionId = String(prepared?.sessionId || sessionId || "").trim();
+  const resolvedFileId = parseOptionalInt(prepared?.fileId ?? prepared?.activeFileId, { min: 1, fallback: -1 });
+  const season = parseOptionalInt(meta.season ?? stream.tizenP2p?.season ?? stream.raw?.tizenP2p?.season, { min: 0, fallback: null });
+  const episode = parseOptionalInt(meta.episode ?? stream.tizenP2p?.episode ?? stream.raw?.tizenP2p?.episode, { min: 1, fallback: null });
+  const hintFilename = String(meta.hintFilename || stream.tizenP2p?.hintFilename || getHintFilename(stream) || "").trim();
+  const magnetUri = String(meta.magnetUri || stream.tizenP2p?.magnetUri || getMagnetUri(stream) || "").trim();
+  const trackers = Array.isArray(meta.trackers) && meta.trackers.length
+    ? [...meta.trackers]
+    : getTrackers(stream, magnetUri);
 
   const tizenP2p = {
     kind: "tizen-streaming-server",
@@ -215,6 +249,12 @@ function buildRelayResolvedStream(stream, phone, prepared, infoHash, fallbackFil
     baseUrl,
     infoHash,
     fileIdx: resolvedFileIdx,
+    ...(resolvedFileId > 0 ? { fileId: resolvedFileId } : {}),
+    ...(season !== null ? { season } : {}),
+    ...(episode !== null ? { episode } : {}),
+    ...(hintFilename ? { hintFilename } : {}),
+    ...(magnetUri ? { magnetUri } : {}),
+    ...(trackers.length ? { trackers } : {}),
     playbackUrl,
     relayDeviceId: phone.deviceId,
     relayDeviceName: phone.name || "Android Phone",
@@ -266,8 +306,24 @@ export function createRelayPlaybackCoordinator() {
   let lastStandbyPingAt = 0;
   let prewarmedState = null;
   let prewarmCleanupTimer = null;
+  let prewarmInFlight = null;
+  let prewarmGeneration = 0;
+  let lastThermalRecordedKey = "";
+  let lastStallRecordedKey = "";
+  let lastManualStallAt = 0;
+  let lastManualStallKey = "";
+
+  function resetSessionTelemetry() {
+    lastTorrentStat = null;
+    lastPlaybackRisks = [];
+    lastThermalRecordedKey = "";
+    lastStallRecordedKey = "";
+    lastManualStallAt = 0;
+    lastManualStallKey = "";
+  }
 
   function clearPrewarmState({ drop = false, fetchImpl } = {}) {
+    prewarmGeneration += 1;
     if (prewarmCleanupTimer) {
       clearTimeout(prewarmCleanupTimer);
       prewarmCleanupTimer = null;
@@ -291,6 +347,10 @@ export function createRelayPlaybackCoordinator() {
         return false;
       }
       if (ping.deviceId && phone.deviceId && String(ping.deviceId) !== String(phone.deviceId)) {
+        return false;
+      }
+      // Bug #4 fix: a phone whose engine is not ready must never be treated as healthy.
+      if (ping.engineReady === false) {
         return false;
       }
       if (phone.token && typeof statusImpl === "function") {
@@ -321,13 +381,18 @@ export function createRelayPlaybackCoordinator() {
   }
 
   async function maybeCheckStandby(deps = {}) {
+    const store = deps.store || RelaySettingsStore;
+    const settings = store && typeof store.get === "function" ? store.get() : {};
+    // Bug #14 fix: never ping standby phones when auto failover is disabled.
+    if (!settings?.autoFailoverEnabled) {
+      standbyPhone = null;
+      return null;
+    }
     const now = Date.now();
     if (now - lastStandbyPingAt < STANDBY_PING_INTERVAL_MS) {
       return standbyPhone;
     }
     lastStandbyPingAt = now;
-    const store = deps.store || RelaySettingsStore;
-    const settings = store.get();
     const excludeId = activeSession?.phone?.deviceId || "";
     const backups = (settings.pairedPhones || []).filter((p) => p.deviceId && p.deviceId !== excludeId && p.lastIp);
     if (!backups.length) {
@@ -341,7 +406,12 @@ export function createRelayPlaybackCoordinator() {
           timeoutMs: 900,
           fetchImpl: deps.fetchImpl
         });
-        if (ping?.deviceId === candidate.deviceId && ping.engineReady !== false) {
+        // Bug #21 fix: never select an already-overheating standby phone.
+        if (
+          ping?.deviceId === candidate.deviceId &&
+          ping.engineReady !== false &&
+          !isCriticalThermalState(ping.thermalStatus)
+        ) {
           standbyPhone = {
             ...candidate,
             latencyMs: Number(ping.latencyMs) || 0,
@@ -357,43 +427,107 @@ export function createRelayPlaybackCoordinator() {
   }
 
   async function maybePrewarmBackup(stat, deps = {}) {
-    if (!activeSession || !standbyPhone || prewarmedState) return false;
-    const thermal = String(activeSession.lastStatus?.thermalStatus || "").toUpperCase();
-    const criticalThermal = thermal === "CRITICAL" || thermal === "EMERGENCY" || thermal === "SHUTDOWN";
+    const store = deps.store || RelaySettingsStore;
+    const settings = store && typeof store.get === "function" ? store.get() : {};
+    // Bug #14 fix: never prewarm backup phone when auto failover is disabled.
+    if (!settings?.autoFailoverEnabled) {
+      return false;
+    }
+    // Bug #15 fix: prevent concurrent duplicate prewarm requests.
+    if (!activeSession || !standbyPhone || prewarmedState || prewarmInFlight) {
+      return false;
+    }
+    const thermalFromStat = String(stat?.thermalStatus || "").toUpperCase();
+    const thermalFromStatus = String(activeSession.lastStatus?.thermalStatus || "").toUpperCase();
+    const isThermalDiagCritical =
+      stat?.diagnosis?.cause === "PHONE_THERMAL_THROTTLE" &&
+      String(stat?.diagnosis?.severity || "").toLowerCase() === "critical";
+    // Bug #21 fix: check thermalStatus from both status and torrent stat, plus critical diagnosis.
+    const criticalThermal =
+      isCriticalThermalState(thermalFromStat) ||
+      isCriticalThermalState(thermalFromStatus) ||
+      isThermalDiagCritical;
     const imminentStallZeroPeers =
       Number(stat?.predictedStallSec) >= 0 &&
       Number(stat?.predictedStallSec) <= 8 &&
       Number(stat?.activePeers) === 0;
-    if (!criticalThermal && !imminentStallZeroPeers) return false;
+    if (!criticalThermal && !imminentStallZeroPeers) {
+      return false;
+    }
 
     const prepareImpl = deps.prepareTorrent || prepareTorrent;
     const sessionId = generateSessionId();
+    // Bug #5 & #6 fix: snapshot target session identity and episode metadata before awaiting.
+    const gen = prewarmGeneration;
+    const targetHash = activeSession.infoHash;
+    const targetFileIdx = activeSession.fileIdx;
+    const targetSessionId = activeSession.sessionId;
+    const targetStandby = { ...standbyPhone };
+    const season = activeSession.season ?? null;
+    const episode = activeSession.episode ?? null;
+    const hintFilename = activeSession.hintFilename || "";
+    const magnetUri = activeSession.magnetUri || "";
+    const trackers = Array.isArray(activeSession.trackers) ? [...activeSession.trackers] : [];
+    const title = activeSession.title || "";
+
+    const task = (async () => {
+      try {
+        const prepared = await prepareImpl(
+          targetStandby,
+          {
+            infoHash: targetHash,
+            magnetUri,
+            trackers,
+            fileIdx: targetFileIdx,
+            season,
+            episode,
+            hintFilename,
+            title,
+            sessionId,
+            preload: true
+          },
+          { timeoutMs: 12000, fetchImpl: deps.fetchImpl }
+        );
+        const stillCurrent =
+          gen === prewarmGeneration &&
+          activeSession &&
+          activeSession.infoHash === targetHash &&
+          activeSession.fileIdx === targetFileIdx &&
+          activeSession.sessionId === targetSessionId;
+        if (!stillCurrent) {
+          // Bug #5 fix: session changed while prewarm was in flight — drop stale prewarm immediately.
+          dropTorrent(targetStandby, targetHash, {
+            sessionId,
+            fetchImpl: deps.fetchImpl
+          }).catch(() => null);
+          return false;
+        }
+        if (prepared?.streamUrl) {
+          prewarmedState = {
+            phone: targetStandby,
+            infoHash: targetHash,
+            fileIdx: targetFileIdx,
+            sessionId,
+            prepared,
+            createdAt: Date.now()
+          };
+          prewarmCleanupTimer = setTimeout(() => {
+            clearPrewarmState({ drop: true, fetchImpl: deps.fetchImpl });
+          }, PREWARM_AUTO_DROP_MS);
+          return true;
+        }
+      } catch (_) {}
+      return false;
+    })();
+
+    prewarmInFlight = task;
     try {
-      const prepared = await prepareImpl(
-        standbyPhone,
-        {
-          infoHash: activeSession.infoHash,
-          fileIdx: activeSession.fileIdx,
-          sessionId,
-          preload: true
-        },
-        { timeoutMs: 12000, fetchImpl: deps.fetchImpl }
-      );
-      if (prepared?.streamUrl) {
-        prewarmedState = {
-          phone: { ...standbyPhone },
-          infoHash: activeSession.infoHash,
-          sessionId,
-          prepared,
-          createdAt: Date.now()
-        };
-        prewarmCleanupTimer = setTimeout(() => {
-          clearPrewarmState({ drop: true, fetchImpl: deps.fetchImpl });
-        }, PREWARM_AUTO_DROP_MS);
-        return true;
+      return await task;
+    } finally {
+      if (prewarmInFlight === task) {
+        prewarmInFlight = null;
       }
-    } catch (_) {}
-    return false;
+    }
   }
 
   return {
@@ -410,6 +544,7 @@ export function createRelayPlaybackCoordinator() {
 
     clearActiveSession() {
       activeSession = null;
+      resetSessionTelemetry();
       clearPrewarmState({ drop: false });
     },
 
@@ -443,18 +578,71 @@ export function createRelayPlaybackCoordinator() {
       return getLastDiscovery();
     },
 
+    recordPlaybackStall(streamOrDeviceId = "", { perfStore = RelayPerformanceStore } = {}) {
+      const deviceId =
+        typeof streamOrDeviceId === "string"
+          ? streamOrDeviceId.trim()
+          : String(
+              streamOrDeviceId?.tizenP2p?.relayDeviceId ||
+                streamOrDeviceId?.raw?.tizenP2p?.relayDeviceId ||
+                activeSession?.phone?.deviceId ||
+                ""
+            ).trim();
+      if (!deviceId || !perfStore || typeof perfStore.recordStall !== "function") {
+        return false;
+      }
+      const now = Date.now();
+      const key = `${deviceId}:${activeSession?.sessionId || "none"}`;
+      if (lastManualStallKey === key && now - lastManualStallAt < MANUAL_STALL_DEBOUNCE_MS) {
+        return false;
+      }
+      lastManualStallKey = key;
+      lastManualStallAt = now;
+      perfStore.recordStall(deviceId);
+      return true;
+    },
+
     async getActiveTorrentStat({ timeoutMs = 3000, fetchImpl, getTorrentStatImpl = getTorrentStat, pingImpl = pingPhone, prepareImpl = prepareTorrent, store = RelaySettingsStore, perfStore = RelayPerformanceStore } = {}) {
       if (!activeSession?.phone || !activeSession?.infoHash) {
         return null;
       }
+      const sessionSnapshot = activeSession;
       try {
-        const stat = await getTorrentStatImpl(activeSession.phone, activeSession.infoHash, { timeoutMs, fetchImpl });
+        const stat = await getTorrentStatImpl(sessionSnapshot.phone, sessionSnapshot.infoHash, {
+          timeoutMs,
+          fileId: sessionSnapshot.activeFileId > 0 ? sessionSnapshot.activeFileId : -1,
+          fetchImpl
+        });
         if (!stat || typeof stat !== "object") {
+          return null;
+        }
+        // Bug #13 fix: discard late stat responses after switching movies or episodes.
+        if (
+          !activeSession ||
+          activeSession.sessionId !== sessionSnapshot.sessionId ||
+          activeSession.infoHash !== sessionSnapshot.infoHash ||
+          activeSession.fileIdx !== sessionSnapshot.fileIdx
+        ) {
           return null;
         }
         const preloadedBytes = Number(stat.preloadedBytes ?? 0) || 0;
         const preloadSize = Number(stat.preloadSize ?? stat.preloadSizeBytes ?? 0) || 0;
+        const thermalStatus = String(stat.thermalStatus || "").trim();
+        const activeFileId = parseOptionalInt(stat.activeFileId ?? stat.fileId, { min: 1, fallback: -1 });
+        if (activeFileId > 0) {
+          activeSession.activeFileId = activeFileId;
+        }
+        if (thermalStatus) {
+          activeSession.lastStatus = {
+            ...(activeSession.lastStatus || {}),
+            thermalStatus
+          };
+        }
         const mapped = {
+          infoHash: sessionSnapshot.infoHash,
+          fileIdx: sessionSnapshot.fileIdx,
+          ...(activeFileId > 0 ? { activeFileId } : {}),
+          ...(thermalStatus ? { thermalStatus } : {}),
           downloadSpeed: Number(stat.downloadBps ?? 0) || 0,
           uploadSpeed: Number(stat.uploadBps ?? 0) || 0,
           peers: Number(stat.activePeers ?? 0) || 0,
@@ -479,14 +667,34 @@ export function createRelayPlaybackCoordinator() {
         };
         lastTorrentStat = mapped;
         if (perfStore && typeof perfStore.recordDownloadSample === "function" && mapped.downloadSpeed > 0) {
-          perfStore.recordDownloadSample(activeSession.phone.deviceId, (mapped.downloadSpeed * 8) / 1000000);
+          perfStore.recordDownloadSample(sessionSnapshot.phone.deviceId, (mapped.downloadSpeed * 8) / 1000000);
         }
-        if (mapped.diagnosis?.cause === "PHONE_THERMAL_THROTTLE" && perfStore?.recordThermalEvent) {
-          perfStore.recordThermalEvent(activeSession.phone.deviceId);
+        // Bug #25 fix: edge-trigger thermal event recording once per active thermal episode.
+        const thermalActive =
+          mapped.diagnosis?.cause === "PHONE_THERMAL_THROTTLE" ||
+          isCriticalThermalState(mapped.thermalStatus);
+        const thermalKey = `${sessionSnapshot.phone.deviceId}:${sessionSnapshot.sessionId}`;
+        if (thermalActive && perfStore?.recordThermalEvent) {
+          if (lastThermalRecordedKey !== thermalKey) {
+            lastThermalRecordedKey = thermalKey;
+            perfStore.recordThermalEvent(sessionSnapshot.phone.deviceId);
+          }
+        } else if (!thermalActive && lastThermalRecordedKey === thermalKey) {
+          lastThermalRecordedKey = "";
+        }
+        // Bug #25 fix: edge-trigger stall recording on headOfLineBlocked transitions.
+        const holKey = `${sessionSnapshot.phone.deviceId}:${sessionSnapshot.sessionId}:hol`;
+        if (mapped.headOfLineBlocked && perfStore?.recordStall) {
+          if (lastStallRecordedKey !== holKey) {
+            lastStallRecordedKey = holKey;
+            perfStore.recordStall(sessionSnapshot.phone.deviceId);
+          }
+        } else if (!mapped.headOfLineBlocked && lastStallRecordedKey === holKey) {
+          lastStallRecordedKey = "";
         }
         // Lightweight background warm standby check + predictive pre-warm only on critical signals
         void maybeCheckStandby({ store, pingPhone: pingImpl, fetchImpl })
-          .then(() => maybePrewarmBackup(mapped, { prepareTorrent: prepareImpl, fetchImpl }))
+          .then(() => maybePrewarmBackup(mapped, { prepareTorrent: prepareImpl, fetchImpl, store }))
           .catch(() => null);
         return { ...mapped };
       } catch (_) {
@@ -526,7 +734,8 @@ export function createRelayPlaybackCoordinator() {
         headers["X-Nuvio-Token"] = token;
       }
       const body = { hash: targetHash };
-      if (activeSession?.sessionId) {
+      // Bug #18 fix: never send a sessionId belonging to a different infoHash.
+      if (activeSession?.sessionId && activeSession.infoHash === targetHash) {
         body.sessionId = activeSession.sessionId;
       }
       const url = `${baseUrl}/api/v1/torrents/drop`;
@@ -570,11 +779,36 @@ export function createRelayPlaybackCoordinator() {
         return { action: "fallback-internal", reason: "Not a torrent stream" };
       }
 
+      const explicitFileIdx = parseOptionalInt(
+        stream.fileIdx ?? stream.raw?.fileIdx ?? stream.clientResolve?.fileIdx ?? stream.raw?.clientResolve?.fileIdx,
+        { min: 0, fallback: -1 }
+      );
+      const fileIdx = explicitFileIdx >= 0 ? explicitFileIdx : -1;
+      const season = parseOptionalInt(context?.season, { min: 0, fallback: null });
+      const episode = parseOptionalInt(context?.episode, { min: 1, fallback: null });
+      const trackers = getTrackers(stream, magnetUri);
+      const hintFilename = getHintFilename(stream);
+      const title = String(context?.title || stream.title || stream.name || "").trim();
+
       const findPhoneImpl = deps.findReadyPairedPhone || findReadyPairedPhone;
       const prepareImpl = deps.prepareTorrent || prepareTorrent;
       const pingImpl = deps.pingPhone || pingPhone;
       const statusImpl = deps.getStatus || getStatus;
       const fetchImpl = deps.fetchImpl;
+      const sleepImpl = deps.sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+
+      // Bugs #5 & #13 fix: clear stale stats/risks/prewarm when switching to a different movie or episode.
+      const switchingContent = Boolean(
+        activeSession &&
+          (activeSession.infoHash !== infoHash ||
+            (fileIdx >= 0 && activeSession.fileIdx !== fileIdx) ||
+            (season !== null && activeSession.season !== season) ||
+            (episode !== null && activeSession.episode !== episode))
+      );
+      if (switchingContent) {
+        resetSessionTelemetry();
+        clearPrewarmState({ drop: true, fetchImpl });
+      }
 
       const fallbackOrError = (reason) => {
         if (settings.engineMode === "AUTO" || (settings.engineMode === "EXTERNAL" && settings.allowEngineFsFallback)) {
@@ -621,12 +855,6 @@ export function createRelayPlaybackCoordinator() {
         return fallbackOrError("No paired Nuvio Relay phone is reachable on the local network");
       }
 
-      const explicitFileIdx = Number(
-        stream.fileIdx ?? stream.raw?.fileIdx ?? stream.clientResolve?.fileIdx ?? stream.raw?.clientResolve?.fileIdx
-      );
-      const fileIdx = Number.isFinite(explicitFileIdx) && explicitFileIdx >= 0 ? explicitFileIdx : -1;
-      const trackers = getTrackers(stream, magnetUri);
-      const hintFilename = getHintFilename(stream);
       const sessionId = generateSessionId();
 
       // Prepare-failure cascade: try ranked phones in order before giving up
@@ -635,88 +863,116 @@ export function createRelayPlaybackCoordinator() {
       for (let i = 0; i < candidatePhones.length; i += 1) {
         const selectedPhone = candidatePhones[i];
         const prepStart = Date.now();
-        try {
-          const prepared = await prepareImpl(
-            selectedPhone,
-            {
-              infoHash,
+        let retriedMetadata = false;
+        while (true) {
+          try {
+            const prepared = await prepareImpl(
+              selectedPhone,
+              {
+                infoHash,
+                magnetUri,
+                trackers,
+                fileIdx,
+                season,
+                episode,
+                title,
+                hintFilename,
+                sessionId,
+                preload: true
+              },
+              { fetchImpl }
+            );
+
+            const streamUrl = String(prepared?.streamUrl || prepared?.playbackUrl || "").trim();
+            if (!streamUrl) {
+              lastErrorMsg = "Relay phone did not return a playback stream URL";
+              if (perfStore?.recordPrepareResult) {
+                perfStore.recordPrepareResult(selectedPhone.deviceId, { ok: false });
+              }
+              break;
+            }
+
+            if (perfStore?.recordPrepareResult) {
+              perfStore.recordPrepareResult(selectedPhone.deviceId, {
+                ok: true,
+                startupMs: Math.max(1, Date.now() - prepStart),
+                latencyMs: Number(selectedPhone.latencyMs) || 0
+              });
+            }
+
+            const resolvedStream = buildRelayResolvedStream(stream, selectedPhone, prepared, infoHash, fileIdx, sessionId, {
+              season,
+              episode,
+              hintFilename,
+              magnetUri,
+              trackers
+            });
+            const resolvedFileId = parseOptionalInt(prepared?.fileId ?? prepared?.activeFileId, { min: 1, fallback: -1 });
+            if (activeSession && !switchingContent) {
+              clearPrewarmState({ drop: true, fetchImpl });
+            }
+            activeSession = {
+              phone: { ...selectedPhone },
+              infoHash: resolvedStream.infoHash,
+              fileIdx: resolvedStream.fileIdx,
+              activeFileId: resolvedFileId,
+              season,
+              episode,
+              hintFilename,
               magnetUri,
               trackers,
-              fileIdx,
-              season: Number.isFinite(Number(context?.season)) ? Number(context.season) : null,
-              episode: Number.isFinite(Number(context?.episode)) ? Number(context.episode) : null,
-              title: String(context?.title || stream.title || stream.name || "").trim(),
-              hintFilename,
-              sessionId,
-              preload: true
-            },
-            { fetchImpl }
-          );
+              title,
+              sessionId: resolvedStream.tizenP2p.sessionId || sessionId,
+              streamToken: extractStreamToken(resolvedStream.url),
+              playbackUrl: resolvedStream.url,
+              startedAt: Date.now(),
+              lastStatus: selectedPhone.status || lastPhoneStatus || null
+            };
 
-          const streamUrl = String(prepared?.streamUrl || prepared?.playbackUrl || "").trim();
-          if (!streamUrl) {
-            lastErrorMsg = "Relay phone did not return a playback stream URL";
+            return {
+              action: "resolved",
+              stream: resolvedStream,
+              phone: {
+                deviceId: selectedPhone.deviceId,
+                name: selectedPhone.name,
+                lastIp: selectedPhone.lastIp,
+                port: selectedPhone.port
+              }
+            };
+          } catch (error) {
+            // Bug #8 fix: retry once when relay reports 503 METADATA_TIMEOUT before failing over.
+            if (!retriedMetadata && error?.status === 503 && error?.serverCode === "METADATA_TIMEOUT") {
+              retriedMetadata = true;
+              const waitMs = Math.min(5000, Math.max(500, (Number(error.retryAfterSec) || 2) * 1000));
+              await sleepImpl(waitMs);
+              continue;
+            }
+            lastErrorMsg = error?.message || lastErrorMsg;
             if (perfStore?.recordPrepareResult) {
               perfStore.recordPrepareResult(selectedPhone.deviceId, { ok: false });
             }
-            continue;
-          }
-
-          if (perfStore?.recordPrepareResult) {
-            perfStore.recordPrepareResult(selectedPhone.deviceId, {
-              ok: true,
-              startupMs: Math.max(1, Date.now() - prepStart),
-              latencyMs: Number(selectedPhone.latencyMs) || 0
-            });
-          }
-
-          const resolvedStream = buildRelayResolvedStream(stream, selectedPhone, prepared, infoHash, fileIdx, sessionId);
-          activeSession = {
-            phone: { ...selectedPhone },
-            infoHash: resolvedStream.infoHash,
-            fileIdx: resolvedStream.fileIdx,
-            sessionId: resolvedStream.tizenP2p.sessionId || sessionId,
-            streamToken: extractStreamToken(resolvedStream.url),
-            playbackUrl: resolvedStream.url,
-            startedAt: Date.now(),
-            lastStatus: selectedPhone.status || lastPhoneStatus || null
-          };
-
-          return {
-            action: "resolved",
-            stream: resolvedStream,
-            phone: {
-              deviceId: selectedPhone.deviceId,
-              name: selectedPhone.name,
-              lastIp: selectedPhone.lastIp,
-              port: selectedPhone.port
+            // If pinned phone failed prepare, discover backups once and keep cascading
+            if (i === candidatePhones.length - 1 && !triedMore && candidatePhones.length === 1) {
+              triedMore = true;
+              try {
+                const extra = await findPhoneImpl({
+                  excludeDeviceIds: Array.from(seenIds),
+                  fetchImpl,
+                  store,
+                  perfStore,
+                  pingImpl,
+                  statusImpl
+                });
+                const more = Array.isArray(extra?.online) ? extra.online : (extra?.selected ? [extra.selected] : []);
+                more.forEach((p) => {
+                  if (p?.deviceId && !seenIds.has(p.deviceId) && p.engineReady !== false) {
+                    seenIds.add(p.deviceId);
+                    candidatePhones.push(p);
+                  }
+                });
+              } catch (_) {}
             }
-          };
-        } catch (error) {
-          lastErrorMsg = error?.message || lastErrorMsg;
-          if (perfStore?.recordPrepareResult) {
-            perfStore.recordPrepareResult(selectedPhone.deviceId, { ok: false });
-          }
-          // If pinned phone failed prepare, discover backups once and keep cascading
-          if (i === candidatePhones.length - 1 && !triedMore && candidatePhones.length === 1) {
-            triedMore = true;
-            try {
-              const extra = await findPhoneImpl({
-                excludeDeviceIds: Array.from(seenIds),
-                fetchImpl,
-                store,
-                perfStore,
-                pingImpl,
-                statusImpl
-              });
-              const more = Array.isArray(extra?.online) ? extra.online : (extra?.selected ? [extra.selected] : []);
-              more.forEach((p) => {
-                if (p?.deviceId && !seenIds.has(p.deviceId) && p.engineReady !== false) {
-                  seenIds.add(p.deviceId);
-                  candidatePhones.push(p);
-                }
-              });
-            } catch (_) {}
+            break;
           }
         }
       }
@@ -759,18 +1015,48 @@ export function createRelayPlaybackCoordinator() {
       }
 
       const infoHash = normalizeInfoHash(p2p.infoHash || getInfoHash(streamCandidate));
-      const magnetUri = getMagnetUri(streamCandidate);
-      const fileIdx = Number.isFinite(Number(p2p.fileIdx)) ? Number(p2p.fileIdx) : -1;
+      const sameSessionHash = Boolean(activeSession && activeSession.infoHash === infoHash);
+      const magnetUri = getMagnetUri(streamCandidate) || (sameSessionHash ? activeSession.magnetUri || "" : "");
+      const trackers = getTrackers(streamCandidate, magnetUri);
+      const finalTrackers = trackers.length ? trackers : (sameSessionHash && Array.isArray(activeSession.trackers) ? [...activeSession.trackers] : []);
+      const fileIdx = parseOptionalInt(p2p.fileIdx, {
+        min: 0,
+        fallback: sameSessionHash ? parseOptionalInt(activeSession.fileIdx, { min: 0, fallback: -1 }) : -1
+      });
+      const season = parseOptionalInt(p2p.season ?? (sameSessionHash ? activeSession.season : null), { min: 0, fallback: null });
+      const episode = parseOptionalInt(p2p.episode ?? (sameSessionHash ? activeSession.episode : null), { min: 1, fallback: null });
+      const hintFilename = String(p2p.hintFilename || (sameSessionHash ? activeSession.hintFilename : "") || getHintFilename(streamCandidate) || "").trim();
+      const title = String(streamCandidate.title || streamCandidate.name || (sameSessionHash ? activeSession.title : "") || "").trim();
 
-      // Use pre-warmed backup instantly if available and matching the current stream
-      if (prewarmedState?.phone && prewarmedState.infoHash === infoHash && prewarmedState.prepared?.streamUrl) {
+      // Bugs #5 & #6 fix: reuse pre-warmed backup only when both infoHash and fileIdx match.
+      if (
+        prewarmedState?.phone &&
+        prewarmedState.infoHash === infoHash &&
+        (fileIdx < 0 || prewarmedState.fileIdx === fileIdx) &&
+        prewarmedState.prepared?.streamUrl
+      ) {
         const readyWarm = prewarmedState;
         clearPrewarmState({ drop: false });
-        const resolvedStream = buildRelayResolvedStream(streamCandidate, readyWarm.phone, readyWarm.prepared, infoHash, fileIdx, readyWarm.sessionId);
+        resetSessionTelemetry();
+        const resolvedStream = buildRelayResolvedStream(streamCandidate, readyWarm.phone, readyWarm.prepared, infoHash, fileIdx, readyWarm.sessionId, {
+          season,
+          episode,
+          hintFilename,
+          magnetUri,
+          trackers: finalTrackers
+        });
+        const resolvedFileId = parseOptionalInt(readyWarm.prepared?.fileId ?? readyWarm.prepared?.activeFileId, { min: 1, fallback: -1 });
         activeSession = {
           phone: { ...readyWarm.phone },
           infoHash: resolvedStream.infoHash,
           fileIdx: resolvedStream.fileIdx,
+          activeFileId: resolvedFileId,
+          season,
+          episode,
+          hintFilename,
+          magnetUri,
+          trackers: finalTrackers,
+          title,
           sessionId: readyWarm.sessionId,
           streamToken: extractStreamToken(resolvedStream.url),
           playbackUrl: resolvedStream.url,
@@ -795,54 +1081,96 @@ export function createRelayPlaybackCoordinator() {
         pingImpl,
         statusImpl
       });
-      const backupPhone = discovery?.selected || null;
-      if (!backupPhone) {
-        return { status: "unavailable" };
+      // Bug #17 fix: cascade through ALL ready backup phones instead of stopping at the first failure.
+      const backups = [];
+      const seenBackupIds = new Set();
+      const rawCandidates = Array.isArray(discovery?.online) && discovery.online.length
+        ? discovery.online
+        : (discovery?.selected ? [discovery.selected] : []);
+      if (discovery?.selected?.deviceId && discovery.selected.engineReady !== false) {
+        seenBackupIds.add(discovery.selected.deviceId);
+        backups.push(discovery.selected);
       }
-
-      const sessionId = generateSessionId();
-      try {
-        const prepared = await prepareImpl(
-          backupPhone,
-          {
-            infoHash,
-            magnetUri,
-            trackers: getTrackers(streamCandidate, magnetUri),
-            fileIdx,
-            hintFilename: getHintFilename(streamCandidate),
-            sessionId,
-            title: String(streamCandidate.title || streamCandidate.name || "").trim(),
-            preload: true
-          },
-          { fetchImpl }
-        );
-        const streamUrl = String(prepared?.streamUrl || prepared?.playbackUrl || "").trim();
-        if (!streamUrl) {
-          return { status: "unavailable" };
+      rawCandidates.forEach((p) => {
+        if (p?.deviceId && !seenBackupIds.has(p.deviceId) && p.engineReady !== false) {
+          seenBackupIds.add(p.deviceId);
+          backups.push(p);
         }
-
-        const resolvedStream = buildRelayResolvedStream(streamCandidate, backupPhone, prepared, infoHash, fileIdx, sessionId);
-        activeSession = {
-          phone: { ...backupPhone },
-          infoHash: resolvedStream.infoHash,
-          fileIdx: resolvedStream.fileIdx,
-          sessionId: resolvedStream.tizenP2p.sessionId || sessionId,
-          streamToken: extractStreamToken(resolvedStream.url),
-          playbackUrl: resolvedStream.url,
-          startedAt: Date.now(),
-          lastStatus: backupPhone.status || lastPhoneStatus || null
-        };
-
-        return {
-          status: "failover",
-          stream: resolvedStream,
-          resumeSeconds: Math.max(0, Number(currentSeconds) || 0),
-          fromDeviceName,
-          toDeviceName: String(backupPhone.name || backupPhone.deviceId)
-        };
-      } catch (_) {
+      });
+      if (!backups.length) {
         return { status: "unavailable" };
       }
+
+      for (const backupPhone of backups) {
+        const sessionId = generateSessionId();
+        try {
+          const prepared = await prepareImpl(
+            backupPhone,
+            {
+              infoHash,
+              magnetUri,
+              trackers: finalTrackers,
+              fileIdx,
+              season,
+              episode,
+              hintFilename,
+              sessionId,
+              title,
+              preload: true
+            },
+            { fetchImpl }
+          );
+          const streamUrl = String(prepared?.streamUrl || prepared?.playbackUrl || "").trim();
+          if (!streamUrl) {
+            if (perfStore?.recordPrepareResult) {
+              perfStore.recordPrepareResult(backupPhone.deviceId, { ok: false });
+            }
+            continue;
+          }
+
+          clearPrewarmState({ drop: true, fetchImpl });
+          resetSessionTelemetry();
+          const resolvedStream = buildRelayResolvedStream(streamCandidate, backupPhone, prepared, infoHash, fileIdx, sessionId, {
+            season,
+            episode,
+            hintFilename,
+            magnetUri,
+            trackers: finalTrackers
+          });
+          const resolvedFileId = parseOptionalInt(prepared?.fileId ?? prepared?.activeFileId, { min: 1, fallback: -1 });
+          activeSession = {
+            phone: { ...backupPhone },
+            infoHash: resolvedStream.infoHash,
+            fileIdx: resolvedStream.fileIdx,
+            activeFileId: resolvedFileId,
+            season,
+            episode,
+            hintFilename,
+            magnetUri,
+            trackers: finalTrackers,
+            title,
+            sessionId: resolvedStream.tizenP2p.sessionId || sessionId,
+            streamToken: extractStreamToken(resolvedStream.url),
+            playbackUrl: resolvedStream.url,
+            startedAt: Date.now(),
+            lastStatus: backupPhone.status || lastPhoneStatus || null
+          };
+
+          return {
+            status: "failover",
+            stream: resolvedStream,
+            resumeSeconds: Math.max(0, Number(currentSeconds) || 0),
+            fromDeviceName,
+            toDeviceName: String(backupPhone.name || backupPhone.deviceId)
+          };
+        } catch (_) {
+          if (perfStore?.recordPrepareResult) {
+            perfStore.recordPrepareResult(backupPhone.deviceId, { ok: false });
+          }
+        }
+      }
+
+      return { status: "unavailable" };
     },
 
     async checkActivePhoneHealth(streamCandidate = {}, deps = {}) {
@@ -888,24 +1216,36 @@ export function createRelayPlaybackCoordinator() {
         return { status: "unavailable", reason: "phone_unhealthy" };
       }
       const infoHash = normalizeInfoHash(p2p.infoHash || getInfoHash(streamCandidate));
-      const magnetUri = getMagnetUri(streamCandidate);
-      const fileIdx = Number.isFinite(Number(p2p.fileIdx)) ? Number(p2p.fileIdx) : -1;
+      const sameSessionHash = Boolean(activeSession && activeSession.infoHash === infoHash);
+      const magnetUri = getMagnetUri(streamCandidate) || (sameSessionHash ? activeSession.magnetUri || "" : "");
+      const trackers = getTrackers(streamCandidate, magnetUri);
+      const finalTrackers = trackers.length ? trackers : (sameSessionHash && Array.isArray(activeSession.trackers) ? [...activeSession.trackers] : []);
+      const fileIdx = parseOptionalInt(p2p.fileIdx, {
+        min: 0,
+        fallback: sameSessionHash ? parseOptionalInt(activeSession.fileIdx, { min: 0, fallback: -1 }) : -1
+      });
+      const season = parseOptionalInt(p2p.season ?? (sameSessionHash ? activeSession.season : null), { min: 0, fallback: null });
+      const episode = parseOptionalInt(p2p.episode ?? (sameSessionHash ? activeSession.episode : null), { min: 1, fallback: null });
+      const hintFilename = String(p2p.hintFilename || (sameSessionHash ? activeSession.hintFilename : "") || getHintFilename(streamCandidate) || "").trim();
+      const title = String(streamCandidate.title || streamCandidate.name || (sameSessionHash ? activeSession.title : "") || "").trim();
       if (!infoHash && !magnetUri) {
         return { status: "unavailable" };
       }
       const prepareImpl = deps.prepareTorrent || prepareTorrent;
-      const sessionId = activeSession?.sessionId || p2p.sessionId || generateSessionId();
+      const sessionId = (sameSessionHash && activeSession?.sessionId) || p2p.sessionId || generateSessionId();
       try {
         const prepared = await prepareImpl(
           currentPhone,
           {
             infoHash,
             magnetUri,
-            trackers: getTrackers(streamCandidate, magnetUri),
+            trackers: finalTrackers,
             fileIdx,
-            hintFilename: getHintFilename(streamCandidate),
+            season,
+            episode,
+            hintFilename,
             sessionId,
-            title: String(streamCandidate.title || streamCandidate.name || "").trim(),
+            title,
             preload: true
           },
           { timeoutMs: 15000, fetchImpl: deps.fetchImpl }
@@ -914,11 +1254,25 @@ export function createRelayPlaybackCoordinator() {
         if (!streamUrl) {
           return { status: "unavailable" };
         }
-        const resolvedStream = buildRelayResolvedStream(streamCandidate, currentPhone, prepared, infoHash, fileIdx, sessionId);
+        const resolvedStream = buildRelayResolvedStream(streamCandidate, currentPhone, prepared, infoHash, fileIdx, sessionId, {
+          season,
+          episode,
+          hintFilename,
+          magnetUri,
+          trackers: finalTrackers
+        });
+        const resolvedFileId = parseOptionalInt(prepared?.fileId ?? prepared?.activeFileId, { min: 1, fallback: -1 });
         activeSession = {
           phone: { ...currentPhone },
           infoHash: resolvedStream.infoHash,
           fileIdx: resolvedStream.fileIdx,
+          activeFileId: resolvedFileId,
+          season,
+          episode,
+          hintFilename,
+          magnetUri,
+          trackers: finalTrackers,
+          title,
           sessionId: resolvedStream.tizenP2p.sessionId || sessionId,
           streamToken: extractStreamToken(resolvedStream.url),
           playbackUrl: resolvedStream.url,
@@ -946,6 +1300,7 @@ export function createRelayPlaybackCoordinator() {
       }
       const sessionToDrop = activeSession;
       activeSession = null;
+      resetSessionTelemetry();
       clearPrewarmState({ drop: true, fetchImpl: deps.fetchImpl });
       const dropImpl = deps.dropTorrent || dropTorrent;
       try {

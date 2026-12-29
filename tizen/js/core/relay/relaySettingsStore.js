@@ -226,6 +226,8 @@ export function createMemoryStorage() {
 
 export function createRelaySettingsStore({ storage = null, storageKey = STORAGE_KEY } = {}) {
   const memoryFallback = createMemoryStorage();
+  let lastKnownValid = null;
+  let persistentWriteFailed = false;
 
   function resolveStorage() {
     if (storage) {
@@ -235,39 +237,77 @@ export function createRelaySettingsStore({ storage = null, storageKey = STORAGE_
   }
 
   function readRaw() {
+    if (persistentWriteFailed) {
+      try {
+        const memText = memoryFallback.getItem(storageKey);
+        if (!memText) {
+          return { ok: true, data: lastKnownValid ? cloneSettings(lastKnownValid) : null, fromMemory: true };
+        }
+        const parsedMem = JSON.parse(memText);
+        return {
+          ok: true,
+          data: parsedMem && typeof parsedMem === "object" ? parsedMem : null,
+          fromMemory: true
+        };
+      } catch (_) {
+        return { ok: true, data: lastKnownValid ? cloneSettings(lastKnownValid) : null, fromMemory: true };
+      }
+    }
     const activeStorage = resolveStorage();
     try {
       const text = activeStorage.getItem(storageKey);
       if (!text) {
-        return null;
+        return { ok: true, data: null, fromMemory: false };
       }
       const parsed = JSON.parse(text);
-      return parsed && typeof parsed === "object" ? parsed : null;
+      if (parsed && typeof parsed === "object") {
+        memoryFallback.setItem(storageKey, JSON.stringify(parsed));
+        return { ok: true, data: parsed, fromMemory: false };
+      }
+      return { ok: true, data: null, fromMemory: false };
     } catch (_) {
-      return null;
+      // Transient read error: fall back to in-memory mirror/cache without wiping storage.
+      try {
+        const memText = memoryFallback.getItem(storageKey);
+        if (memText) {
+          const parsedMem = JSON.parse(memText);
+          if (parsedMem && typeof parsedMem === "object") {
+            return { ok: false, data: parsedMem, fromMemory: true };
+          }
+        }
+      } catch (_) {}
+      return { ok: false, data: lastKnownValid ? cloneSettings(lastKnownValid) : null, fromMemory: true };
     }
   }
 
   function writeRaw(settings) {
+    const serialized = JSON.stringify(settings);
+    memoryFallback.setItem(storageKey, serialized);
+    lastKnownValid = cloneSettings(settings);
     const activeStorage = resolveStorage();
     try {
-      activeStorage.setItem(storageKey, JSON.stringify(settings));
+      activeStorage.setItem(storageKey, serialized);
+      persistentWriteFailed = false;
     } catch (_) {
-      memoryFallback.setItem(storageKey, JSON.stringify(settings));
+      persistentWriteFailed = true;
     }
   }
 
   let cachedTvId = "";
 
   function loadCurrent() {
-    const raw = readRaw();
+    const result = readRaw();
+    const raw = result.data;
     const hadTvId = Boolean(raw && String(raw.tvId || "").trim());
     const normalized = normalizeSettings(raw || {}, cachedTvId);
     cachedTvId = normalized.tvId;
-    if (!hadTvId && raw) {
-      writeRaw(normalized);
-    } else if (!raw) {
-      writeRaw(normalized);
+    if (result.ok) {
+      lastKnownValid = cloneSettings(normalized);
+      if (!result.fromMemory && ((!hadTvId && raw) || !raw)) {
+        writeRaw(normalized);
+      }
+    } else if (!lastKnownValid && raw) {
+      lastKnownValid = cloneSettings(normalized);
     }
     return normalized;
   }

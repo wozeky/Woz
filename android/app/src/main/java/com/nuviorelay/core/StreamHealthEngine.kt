@@ -110,7 +110,8 @@ data class StreamSampleInput(
     val upstreamWaitAvgMs: Double = 0.0,
     val downstreamWaitAvgMs: Double = 0.0,
     val activeStreams: Int = 0,
-    val isEvictingUnderPressure: Boolean = false
+    val isEvictingUnderPressure: Boolean = false,
+    val hasContiguousMeasurement: Boolean = false
 )
 
 /**
@@ -205,10 +206,11 @@ class StreamHealthEngine(
             torrServerBitRateStr = input.torrServerBitRateStr
         )
 
-        val runwayBytes = if (input.contiguousAheadBytes > 0L) {
-            input.contiguousAheadBytes
-        } else {
-            input.cacheFilledBytes.coerceAtLeast(0L)
+        val hasContiguousTelemetry = input.hasContiguousMeasurement || input.activeReaderPiece >= 0
+        val runwayBytes = when {
+            input.contiguousAheadBytes > 0L -> input.contiguousAheadBytes
+            hasContiguousTelemetry -> 0L
+            else -> input.cacheFilledBytes.coerceAtLeast(0L)
         }
         val contiguousRunwaySec = if (estBitrateBps > 0.0) {
             runwayBytes.toDouble() / estBitrateBps

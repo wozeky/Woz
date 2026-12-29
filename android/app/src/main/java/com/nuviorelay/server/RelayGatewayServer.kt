@@ -87,16 +87,24 @@ interface DiagnosticsProvider {
 }
 
 class RangeTelemetryTracker {
-    private val lock = Any()
-    private val lastTtfbMs = AtomicLong(0L)
-    private val rangeRequestCount = AtomicLong(0L)
-    private val abortedStreamCount = AtomicLong(0L)
-    private val seekCount = AtomicLong(0L)
-    private var upstreamWaitSumMs = 0.0
-    private var upstreamWaitSamples = 0L
-    private var downstreamWaitSumMs = 0.0
-    private var downstreamWaitSamples = 0L
-    private var lastRangeStartByHash = HashMap<String, Long>()
+    private class HashTelemetry {
+        val lock = Any()
+        var lastTtfbMs: Long = 0L
+        var rangeRequestCount: Long = 0L
+        var abortedStreamCount: Long = 0L
+        var seekCount: Long = 0L
+        var upstreamWaitSumMs: Double = 0.0
+        var upstreamWaitSamples: Long = 0L
+        var downstreamWaitSumMs: Double = 0.0
+        var downstreamWaitSamples: Long = 0L
+        val expectedNextByteByFile = HashMap<Int, Long>()
+        var nextRequestSeq: Long = 0L
+        val latestRequestSeqByFile = HashMap<Int, Long>()
+    }
+
+    private val byHash = ConcurrentHashMap<String, HashTelemetry>()
+    @Volatile
+    private var lastActiveHash: String = ""
 
     data class Snapshot(
         val ttfbMs: Long,
@@ -107,66 +115,136 @@ class RangeTelemetryTracker {
         val seekCount: Long
     )
 
-    fun recordTtfb(ms: Long) {
-        if (ms >= 0L) lastTtfbMs.set(ms)
+    private fun normalize(hash: String): String = hash.lowercase(Locale.US).trim()
+
+    private fun entryFor(hash: String): HashTelemetry {
+        val key = normalize(hash)
+        if (key.isNotEmpty()) {
+            lastActiveHash = key
+        }
+        return byHash.getOrPut(key) { HashTelemetry() }
     }
 
-    fun recordRangeRequest(hash: String, rangeHeader: String?) {
-        rangeRequestCount.incrementAndGet()
-        if (!rangeHeader.isNullOrBlank() && rangeHeader.startsWith("bytes=")) {
-            val startStr = rangeHeader.removePrefix("bytes=").substringBefore("-").trim()
-            val startByte = startStr.toLongOrNull() ?: return
-            synchronized(lock) {
-                val prev = lastRangeStartByHash[hash]
-                if (prev != null && startByte > 0L && kotlin.math.abs(startByte - prev) > 2L * 1024L * 1024L) {
-                    seekCount.incrementAndGet()
+    fun recordTtfb(hash: String, ms: Long) {
+        if (ms < 0L) return
+        val h = entryFor(hash)
+        synchronized(h.lock) {
+            h.lastTtfbMs = ms
+        }
+    }
+
+    fun recordRangeRequest(hash: String, fileId: Int, rangeHeader: String?, isHead: Boolean = false): Pair<Long?, Long> {
+        val h = entryFor(hash)
+        var startByte: Long? = null
+        var endByte: Long? = null
+        if (!rangeHeader.isNullOrBlank() && rangeHeader.startsWith("bytes=", ignoreCase = true)) {
+            val spec = rangeHeader.substring(6).substringBefore(",").trim()
+            val dashIdx = spec.indexOf('-')
+            if (dashIdx > 0) {
+                startByte = spec.substring(0, dashIdx).trim().toLongOrNull()
+                val endStr = spec.substring(dashIdx + 1).trim()
+                if (endStr.isNotEmpty()) {
+                    endByte = endStr.toLongOrNull()
                 }
-                lastRangeStartByHash[hash] = startByte
+            }
+        }
+        var requestSeq = 0L
+        synchronized(h.lock) {
+            if (!isHead) {
+                h.rangeRequestCount++
+                h.nextRequestSeq++
+                requestSeq = h.nextRequestSeq
+                h.latestRequestSeqByFile[fileId] = requestSeq
+            }
+            if (startByte != null && startByte >= 0L && !isHead) {
+                val expected = h.expectedNextByteByFile[fileId]
+                if (expected != null && kotlin.math.abs(startByte - expected) > SEEK_THRESHOLD_BYTES) {
+                    h.seekCount++
+                }
+                h.expectedNextByteByFile[fileId] = if (endByte != null && endByte >= startByte) {
+                    endByte + 1L
+                } else {
+                    startByte
+                }
+            }
+        }
+        return startByte to requestSeq
+    }
+
+    fun recordBytesDelivered(hash: String, fileId: Int, requestSeq: Long, startByte: Long, bytesDelivered: Long) {
+        if (bytesDelivered <= 0L || requestSeq <= 0L) return
+        val h = byHash[normalize(hash)] ?: return
+        synchronized(h.lock) {
+            if (h.latestRequestSeqByFile[fileId] != requestSeq) {
+                return
+            }
+            val candidate = (startByte.coerceAtLeast(0L)) + bytesDelivered
+            val current = h.expectedNextByteByFile[fileId]
+            if (current == null || candidate > current || startByte < current) {
+                h.expectedNextByteByFile[fileId] = candidate
             }
         }
     }
 
-    fun recordUpstreamWait(ms: Double) {
-        synchronized(lock) {
-            if (upstreamWaitSamples >= 200L) {
-                upstreamWaitSumMs *= 0.5
-                upstreamWaitSamples = 100L
+    fun recordUpstreamWait(hash: String, ms: Double) {
+        val h = entryFor(hash)
+        synchronized(h.lock) {
+            if (h.upstreamWaitSamples >= 200L) {
+                h.upstreamWaitSumMs *= 0.5
+                h.upstreamWaitSamples = 100L
             }
-            upstreamWaitSumMs += ms.coerceAtLeast(0.0)
-            upstreamWaitSamples++
+            h.upstreamWaitSumMs += ms.coerceAtLeast(0.0)
+            h.upstreamWaitSamples++
         }
     }
 
-    fun recordDownstreamWait(ms: Double) {
-        synchronized(lock) {
-            if (downstreamWaitSamples >= 200L) {
-                downstreamWaitSumMs *= 0.5
-                downstreamWaitSamples = 100L
+    fun recordDownstreamWait(hash: String, ms: Double) {
+        val h = entryFor(hash)
+        synchronized(h.lock) {
+            if (h.downstreamWaitSamples >= 200L) {
+                h.downstreamWaitSumMs *= 0.5
+                h.downstreamWaitSamples = 100L
             }
-            downstreamWaitSumMs += ms.coerceAtLeast(0.0)
-            downstreamWaitSamples++
+            h.downstreamWaitSumMs += ms.coerceAtLeast(0.0)
+            h.downstreamWaitSamples++
         }
     }
 
-    fun recordAbortedStream() {
-        abortedStreamCount.incrementAndGet()
+    fun recordAbortedStream(hash: String) {
+        val h = entryFor(hash)
+        synchronized(h.lock) {
+            h.abortedStreamCount++
+        }
     }
 
-    fun snapshot(): Snapshot = synchronized(lock) {
-        Snapshot(
-            ttfbMs = lastTtfbMs.get(),
-            upstreamWaitAvgMs = if (upstreamWaitSamples > 0L) upstreamWaitSumMs / upstreamWaitSamples else 0.0,
-            downstreamWaitAvgMs = if (downstreamWaitSamples > 0L) downstreamWaitSumMs / downstreamWaitSamples else 0.0,
-            rangeRequestCount = rangeRequestCount.get(),
-            abortedStreamCount = abortedStreamCount.get(),
-            seekCount = seekCount.get()
-        )
+    fun snapshot(hash: String? = null): Snapshot {
+        val targetKey = hash?.let(::normalize)?.takeIf { it.isNotEmpty() } ?: lastActiveHash
+        val h = if (targetKey.isNotEmpty()) byHash[targetKey] else null
+        if (h == null) {
+            return Snapshot(0L, 0.0, 0.0, 0L, 0L, 0L)
+        }
+        return synchronized(h.lock) {
+            Snapshot(
+                ttfbMs = h.lastTtfbMs,
+                upstreamWaitAvgMs = if (h.upstreamWaitSamples > 0L) h.upstreamWaitSumMs / h.upstreamWaitSamples else 0.0,
+                downstreamWaitAvgMs = if (h.downstreamWaitSamples > 0L) h.downstreamWaitSumMs / h.downstreamWaitSamples else 0.0,
+                rangeRequestCount = h.rangeRequestCount,
+                abortedStreamCount = h.abortedStreamCount,
+                seekCount = h.seekCount
+            )
+        }
     }
 
     fun clearHash(hash: String) {
-        synchronized(lock) {
-            lastRangeStartByHash.remove(hash)
+        val key = normalize(hash)
+        byHash.remove(key)
+        if (lastActiveHash == key) {
+            lastActiveHash = ""
         }
+    }
+
+    companion object {
+        const val SEEK_THRESHOLD_BYTES = 2L * 1024L * 1024L
     }
 }
 
@@ -178,7 +256,7 @@ class RelayGatewayServer(
     private val statusProvider: StatusProvider,
     private val diagnosticsProvider: DiagnosticsProvider,
     private val bindAddress: InetAddress? = null,
-    private val appVersion: String = "2.0.0",
+    private val appVersion: String = "2.0.2",
     val healthEngine: StreamHealthEngine = StreamHealthEngine(),
     private val pingTelemetryProvider: () -> JSONObject = { JSONObject() },
     private val metadataWaitTimeoutMs: Long = DEFAULT_METADATA_WAIT_TIMEOUT_MS,
@@ -198,19 +276,31 @@ class RelayGatewayServer(
 
     private data class ActiveStreamHandle(
         val infoHash: String,
+        val fileId: Int,
         val tvId: String,
         val sessionId: String,
         val clientSocket: Socket,
         val workerThread: Thread,
         val cancelled: AtomicBoolean = AtomicBoolean(false),
         @Volatile var upstreamConn: HttpURLConnection? = null,
-        @Volatile var upstreamStream: InputStream? = null
+        @Volatile var upstreamStream: InputStream? = null,
+        val startedAtMs: Long = System.currentTimeMillis()
+    )
+
+    private class PreloadHandle(
+        val hash: String,
+        val fileId: Int,
+        val cancelled: AtomicBoolean = AtomicBoolean(false),
+        @Volatile var conn: HttpURLConnection? = null
     )
 
     private val activeSockets: MutableSet<Socket> = Collections.newSetFromMap(ConcurrentHashMap())
     private val activeStreamHandles: MutableSet<ActiveStreamHandle> = Collections.newSetFromMap(ConcurrentHashMap())
-    private val activePreloads = ConcurrentHashMap<String, HttpURLConnection>()
-    private val probeCacheByHash = ConcurrentHashMap<String, AudioProbeResult>()
+    private val activePreloads = ConcurrentHashMap<String, PreloadHandle>()
+    private val probeCacheByFileKey = ConcurrentHashMap<String, AudioProbeResult>()
+    private val activeFileIdByHash = ConcurrentHashMap<String, Int>()
+    @Volatile
+    private var lastActiveTarget: Pair<String, Int>? = null
     val rangeTelemetry = RangeTelemetryTracker()
 
     private var serverSocket: ServerSocket? = null
@@ -227,6 +317,17 @@ class RelayGatewayServer(
     fun getActiveStreamCount(): Int = activeStreams.get()
 
     fun getLastActivityMs(): Long = lastActivityMs.get()
+
+    fun getPrimaryActiveStreamTarget(): Pair<String, Int>? {
+        val active = activeStreamHandles.maxByOrNull { it.startedAtMs }
+        return if (active != null) active.infoHash to active.fileId else lastActiveTarget
+    }
+
+    fun getCachedProbe(hash: String, fileId: Int): AudioProbeResult? {
+        return probeCacheByFileKey["${hash.lowercase(Locale.US).trim()}:$fileId"]
+    }
+
+    internal fun activePreloadCount(): Int = activePreloads.size
 
     fun getLanSpeedBps(): Long {
         val now = System.currentTimeMillis()
@@ -365,9 +466,18 @@ class RelayGatewayServer(
         return closed
     }
 
+    private fun cancelPreloadHandle(handle: PreloadHandle) {
+        handle.cancelled.set(true)
+        val conn = handle.conn
+        handle.conn = null
+        if (conn != null) {
+            disconnectAsync(null, conn)
+        }
+    }
+
     private fun cancelPreload(hash: String) {
-        val conn = activePreloads.remove(hash.lowercase(Locale.US).trim()) ?: return
-        disconnectAsync(null, conn)
+        val handle = activePreloads.remove(hash.lowercase(Locale.US).trim()) ?: return
+        cancelPreloadHandle(handle)
     }
 
     private fun cancelStalePreloadsExcept(keepHash: String) {
@@ -615,7 +725,6 @@ class RelayGatewayServer(
         // Public routes (minimal unauthenticated footprint: no pairedDeviceFingerprints)
         when {
             method == "GET" && path == "/api/v1/ping" -> {
-                touchActivity()
                 val telemetry = try {
                     pingTelemetryProvider()
                 } catch (_: Exception) {
@@ -652,6 +761,7 @@ class RelayGatewayServer(
             }
 
             method == "POST" && path == "/api/v1/pair/request" -> {
+                touchActivity()
                 handlePairRequest(bodyBytes, remoteIp, output)
                 return
             }
@@ -676,7 +786,6 @@ class RelayGatewayServer(
             sendJson(output, 401, "Unauthorized", jsonError("Invalid or missing X-Nuvio-Token"))
             return
         }
-        touchActivity()
 
         when {
             method == "GET" && path == "/api/v1/status" -> {
@@ -685,6 +794,7 @@ class RelayGatewayServer(
             }
 
             method == "POST" && path == "/api/v1/torrents/prepare" -> {
+                touchActivity()
                 onStreamActivity()
                 handlePrepareTorrent(bodyBytes, pairedDevice.tvId, headers["host"], output)
             }
@@ -695,13 +805,17 @@ class RelayGatewayServer(
                     sendJson(output, 400, "Bad Request", jsonError("Missing hash parameter"))
                     return
                 }
+                if (activeStreams.get() > 0) {
+                    touchActivity()
+                }
+                val requestedFileId = (query["fileId"] ?: query["index"])?.toIntOrNull()?.takeIf { it > 0 }
                 val stat = engineBackend.getTorrentStat(hash)
                 if (stat == null) {
                     sendJson(output, 404, "Not Found", jsonError("Torrent not found"))
                     return
                 }
                 val cache = engineBackend.getCacheStat(hash)
-                sendJson(output, 200, "OK", torrentStatToJson(stat, cache))
+                sendJson(output, 200, "OK", torrentStatToJson(stat, cache, requestedFileId))
             }
 
             method == "POST" && path == "/api/v1/torrents/drop" -> {
@@ -723,16 +837,21 @@ class RelayGatewayServer(
                 } else {
                     closeActiveStreams(hash, tvId = pairedDevice.tvId, sessionId = sessionId)
                 }
-                val hasRemaining = !force && securityManager.streamTokens.hasActiveTokensForHash(hash)
+                val remainingSessions = if (force) 0 else securityManager.streamTokens.activeSessionCountForHash(hash)
+                val hasRemaining = remainingSessions > 0
                 var dropped = false
                 if (!hasRemaining) {
                     cancelPreload(hash)
                     dropped = engineBackend.dropTorrent(hash)
                     healthEngine.clearHash(hash)
-                    probeCacheByHash.remove(hash)
+                    val probePrefix = "$hash:"
+                    probeCacheByFileKey.keys.removeIf { it.startsWith(probePrefix) }
+                    activeFileIdByHash.remove(hash)
+                    if (lastActiveTarget?.first == hash) {
+                        lastActiveTarget = null
+                    }
                     rangeTelemetry.clearHash(hash)
                 }
-                val remainingSessions = if (hasRemaining) 1 else 0
                 diagnosticsProvider.log(
                     "I",
                     TAG,
@@ -754,10 +873,12 @@ class RelayGatewayServer(
             }
 
             method == "GET" && path == "/api/v1/media/probe" -> {
+                touchActivity()
                 handleMediaProbe(query, output)
             }
 
             method == "GET" && path == "/api/v1/speedtest/ping" -> {
+                touchActivity()
                 sendJson(
                     output,
                     200,
@@ -770,6 +891,7 @@ class RelayGatewayServer(
             }
 
             method == "GET" && path == "/api/v1/speedtest" -> {
+                touchActivity()
                 handleSpeedTest(query, output)
             }
 
@@ -956,6 +1078,36 @@ class RelayGatewayServer(
             isOneBased = isOneBased,
             hintFilename = hintFilename
         )
+        // Bug #8 fix: never guess file 1 blindly when torrent metadata is not ready and caller did not specify fileIdx.
+        if (!metadataReady && requestedFileIdx < 0) {
+            diagnosticsProvider.log(
+                "W",
+                TAG,
+                "Metadata timeout for $resolvedHash with no explicit fileIdx; returning 503 METADATA_TIMEOUT"
+            )
+            val errObj = JSONObject().apply {
+                put("error", "Torrent metadata not ready yet; please retry shortly")
+                put("code", "METADATA_TIMEOUT")
+                put("metadataReady", false)
+                put("infoHash", resolvedHash)
+                put("retryAfterSec", 2)
+            }
+            val bytes = errObj.toString().toByteArray(StandardCharsets.UTF_8)
+            val headers = StringBuilder()
+                .append("HTTP/1.1 503 Service Unavailable\r\n")
+                .append("Content-Type: application/json; charset=utf-8\r\n")
+                .append("Content-Length: ${bytes.size}\r\n")
+                .append("Retry-After: 2\r\n")
+                .append("Cache-Control: no-store\r\n")
+                .appendCorsHeaders()
+                .append("Connection: close\r\n\r\n")
+                .toString()
+            output.write(headers.toByteArray(StandardCharsets.ISO_8859_1))
+            output.write(bytes)
+            output.flush()
+            return
+        }
+
         val torrServerFileId = chosenFile?.id ?: if (requestedFileIdx >= 0) {
             if (isOneBased) requestedFileIdx.coerceAtLeast(1) else requestedFileIdx + 1
         } else {
@@ -972,25 +1124,44 @@ class RelayGatewayServer(
                 ?: (title?.replace(Regex("[^a-zA-Z0-9._-]"), "_")?.take(48)?.plus(".mkv") ?: "video.mkv"))
         val fileSize = chosenFile?.length ?: stat.torrentSize
         val mimeType = resolveVideoContentType(fileName, null)
+        val probeCacheKey = "$resolvedHash:$torrServerFileId"
+
+        activeFileIdByHash[resolvedHash] = torrServerFileId
+        lastActiveTarget = resolvedHash to torrServerFileId
 
         if (shouldPreload) {
             cancelStalePreloadsExcept(resolvedHash)
+            // Bug #16 fix: track PreloadHandle identity so finishing old workers cannot remove newer preloads
+            // and cancellation arriving before onConnReady still aborts the connection immediately.
+            val preloadHandle = PreloadHandle(resolvedHash, torrServerFileId)
+            activePreloads.put(resolvedHash, preloadHandle)?.let { previous ->
+                cancelPreloadHandle(previous)
+            }
             val preloadTask = Runnable {
                 try {
+                    if (preloadHandle.cancelled.get() || activePreloads[resolvedHash] !== preloadHandle) {
+                        return@Runnable
+                    }
                     engineBackend.preloadTorrentWithCancel(resolvedHash, torrServerFileId, fileName) { conn ->
-                        activePreloads[resolvedHash]?.let { prev ->
-                            if (prev !== conn) {
-                                try {
-                                    prev.disconnect()
-                                } catch (_: Exception) {
-                                }
+                        if (preloadHandle.cancelled.get() || activePreloads[resolvedHash] !== preloadHandle) {
+                            try {
+                                conn.disconnect()
+                            } catch (_: Exception) {
+                            }
+                            return@preloadTorrentWithCancel
+                        }
+                        preloadHandle.conn = conn
+                        if (preloadHandle.cancelled.get() || activePreloads[resolvedHash] !== preloadHandle) {
+                            preloadHandle.conn = null
+                            try {
+                                conn.disconnect()
+                            } catch (_: Exception) {
                             }
                         }
-                        activePreloads[resolvedHash] = conn
                     }
                 } catch (_: Exception) {
                 } finally {
-                    activePreloads.remove(resolvedHash)
+                    activePreloads.remove(resolvedHash, preloadHandle)
                 }
             }
             val pool = preloadExecutor
@@ -998,6 +1169,7 @@ class RelayGatewayServer(
                 try {
                     pool.execute(preloadTask)
                 } catch (_: Exception) {
+                    activePreloads.remove(resolvedHash, preloadHandle)
                 }
             } else {
                 Thread(preloadTask, "NuvioPreloadWorker").apply {
@@ -1007,18 +1179,22 @@ class RelayGatewayServer(
             }
         }
 
+        // Bug #18 fix: supersede old sessions for the same (tvId, hash) so retries/episode switches
+        // never leave orphaned 4h tokens blocking torrent cleanup. Other TVs stay completely isolated.
+        securityManager.streamTokens.invalidateByTvAndHash(tvId, resolvedHash)
         val streamTokenEntry = securityManager.streamTokens.mint(resolvedHash, torrServerFileId, tvId, sessionId)
         val encodedName = TorrServerClient.encodePathSegment(fileName)
         val streamPath = "/stream/${streamTokenEntry.token}/$resolvedHash/$torrServerFileId/$encodedName"
         val cleanHost = hostHeader?.trim()?.takeIf { it.isNotEmpty() }
         val streamUrl = if (cleanHost != null) "http://$cleanHost$streamPath" else streamPath
 
+        // Bug #11 fix: cache EBML/audio probes per (hash, fileId) so Episode 1 never leaks into Episode 2.
         val audioProbe = if (stat.preloadedBytes >= PROBE_BYTES) {
             probeUpstreamHeader(resolvedHash, torrServerFileId, fileName, deadlineMs = PREPARE_PROBE_DEADLINE_MS).also {
-                if (it.isMatroska) probeCacheByHash[resolvedHash] = it
+                if (it.isMatroska) probeCacheByFileKey[probeCacheKey] = it
             }
         } else {
-            probeCacheByHash[resolvedHash]
+            probeCacheByFileKey[probeCacheKey]
                 ?: AudioProbeResult(false, emptyList(), emptyList(), null, false, null)
         }
 
@@ -1068,7 +1244,7 @@ class RelayGatewayServer(
         }
         val stat = engineBackend.getTorrentStat(hash)
         val resolvedIndex = if (rawIndex <= 0) {
-            TorrServerClient.pickBestVideoFile(stat?.files.orEmpty())?.id ?: 1
+            activeFileIdByHash[hash] ?: TorrServerClient.pickBestVideoFile(stat?.files.orEmpty())?.id ?: 1
         } else {
             rawIndex
         }
@@ -1076,7 +1252,7 @@ class RelayGatewayServer(
             ?.takeIf { it.isNotBlank() } ?: "video.mkv"
         val probe = probeUpstreamHeader(hash, resolvedIndex, fileName, deadlineMs = MEDIA_PROBE_DEADLINE_MS)
         if (probe.isMatroska) {
-            probeCacheByHash[hash] = probe
+            probeCacheByFileKey["$hash:$resolvedIndex"] = probe
         }
         sendJson(output, 200, "OK", probe.toJson())
     }
@@ -1188,19 +1364,29 @@ class RelayGatewayServer(
 
         val upstreamUrl = engineBackend.buildStreamUrl(infoHash, fileIdx, rawFileName)
         val rangeHeader = reqHeaders["range"]
-        rangeTelemetry.recordRangeRequest(infoHash, rangeHeader)
+        val (startByteRaw, requestSeq) = rangeTelemetry.recordRangeRequest(infoHash, fileIdx, rangeHeader, isHead = isHead)
+        val startByte = startByteRaw ?: 0L
 
         val streamHandle = ActiveStreamHandle(
             infoHash = infoHash,
+            fileId = fileIdx,
             tvId = tokenEntry.tvId,
             sessionId = tokenEntry.sessionId,
             clientSocket = clientSocket,
             workerThread = Thread.currentThread()
         )
+        activeFileIdByHash[infoHash] = fileIdx
+        lastActiveTarget = infoHash to fileIdx
         activeStreamHandles.add(streamHandle)
         activeStreams.incrementAndGet()
         onStreamActivity()
         touchActivity()
+
+        try {
+            clientSocket.tcpNoDelay = true
+            clientSocket.sendBufferSize = STREAM_SEND_BUFFER_BYTES
+        } catch (_: Exception) {
+        }
 
         val reqStartMs = System.currentTimeMillis()
         var conn: HttpURLConnection? = null
@@ -1258,9 +1444,10 @@ class RelayGatewayServer(
             if (!isHead && code in 200..299) {
                 val upstreamStream = conn.inputStream
                 streamHandle.upstreamStream = upstreamStream
-                val buf = ByteArray(64 * 1024)
+                val buf = ByteArray(STREAM_COPY_BUFFER_BYTES)
                 var lastTouch = System.currentTimeMillis()
                 var recordedFirstByte = false
+                var totalDelivered = 0L
                 while (running.get() && !streamHandle.cancelled.get()) {
                     val readStartNs = System.nanoTime()
                     val read = upstreamStream.read(buf)
@@ -1268,24 +1455,26 @@ class RelayGatewayServer(
                     if (read <= 0 || streamHandle.cancelled.get()) break
                     if (!recordedFirstByte) {
                         recordedFirstByte = true
-                        rangeTelemetry.recordTtfb(System.currentTimeMillis() - reqStartMs)
+                        rangeTelemetry.recordTtfb(infoHash, System.currentTimeMillis() - reqStartMs)
                     }
-                    if (upstreamWaitMs >= 5.0) {
-                        rangeTelemetry.recordUpstreamWait(upstreamWaitMs)
-                    }
+                    // Record all samples (no >= 5ms bias) so averages reflect true latency.
+                    rangeTelemetry.recordUpstreamWait(infoHash, upstreamWaitMs)
                     val writeStartNs = System.nanoTime()
                     rawOutput.write(buf, 0, read)
                     val downstreamWaitMs = (System.nanoTime() - writeStartNs) / 1_000_000.0
-                    if (downstreamWaitMs >= 5.0) {
-                        rangeTelemetry.recordDownstreamWait(downstreamWaitMs)
-                    }
+                    rangeTelemetry.recordDownstreamWait(infoHash, downstreamWaitMs)
+                    totalDelivered += read.toLong()
                     recordLanBytes(read.toLong())
                     val now = System.currentTimeMillis()
                     if (now - lastTouch > 2_000L) {
                         tokenEntry.lastActivityMs = now
                         lastActivityMs.set(now)
                         lastTouch = now
+                        rangeTelemetry.recordBytesDelivered(infoHash, fileIdx, requestSeq, startByte, totalDelivered)
                     }
+                }
+                if (totalDelivered > 0L) {
+                    rangeTelemetry.recordBytesDelivered(infoHash, fileIdx, requestSeq, startByte, totalDelivered)
                 }
                 rawOutput.flush()
             }
@@ -1311,8 +1500,8 @@ class RelayGatewayServer(
             }
         } finally {
             activeStreamHandles.remove(streamHandle)
-            if (abortedEarly) {
-                rangeTelemetry.recordAbortedStream()
+            if (abortedEarly && !streamHandle.cancelled.get()) {
+                rangeTelemetry.recordAbortedStream(infoHash)
             }
             try {
                 conn?.disconnect()
@@ -1384,16 +1573,23 @@ class RelayGatewayServer(
         }
     }
 
-    private fun torrentStatToJson(stat: TorrentStat, cache: CacheStat?): JSONObject {
+    private fun torrentStatToJson(stat: TorrentStat, cache: CacheStat?, requestedFileId: Int? = null): JSONObject {
         val normHash = stat.hash.lowercase(Locale.US).trim()
-        val cachedProbe = probeCacheByHash[normHash]
-        val rt = rangeTelemetry.snapshot()
+        // Bug #10 fix: resolve the active file instead of always picking the largest file.
+        val activeFileId = requestedFileId?.takeIf { it > 0 }
+            ?: activeStreamHandles.firstOrNull { it.infoHash == normHash }?.fileId
+            ?: activeFileIdByHash[normHash]
+        val primaryFile = activeFileId?.let { id -> stat.files.firstOrNull { it.id == id } }
+            ?: TorrServerClient.pickBestVideoFile(stat.files)
+        val resolvedFileId = primaryFile?.id ?: activeFileId ?: -1
+        val cachedProbe = if (resolvedFileId > 0) probeCacheByFileKey["$normHash:$resolvedFileId"] else null
+        val rt = rangeTelemetry.snapshot(normHash)
         val telemetry = try {
             pingTelemetryProvider()
         } catch (_: Exception) {
             JSONObject()
         }
-        val primaryFile = TorrServerClient.pickBestVideoFile(stat.files)
+        val thermalStatus = telemetry.optString("thermalStatus", "OK")
         val health = healthEngine.recordAndEvaluate(
             StreamSampleInput(
                 hash = normHash,
@@ -1415,18 +1611,21 @@ class RelayGatewayServer(
                 frontierPieceCompletePct = cache?.frontierPieceCompletePct ?: 0.0,
                 chunksReadUseful = stat.chunksReadUseful,
                 chunksReadWasted = stat.chunksReadWasted,
-                thermalStatus = telemetry.optString("thermalStatus", "OK"),
+                thermalStatus = thermalStatus,
                 engineReady = engineBackend.isReady(),
                 hasRiskyOnlyAudio = cachedProbe?.hasRiskyOnlyAudio ?: false,
                 upstreamWaitAvgMs = rt.upstreamWaitAvgMs,
                 downstreamWaitAvgMs = rt.downstreamWaitAvgMs,
-                activeStreams = activeStreams.get()
+                activeStreams = activeStreams.get(),
+                hasContiguousMeasurement = cache?.hasPieceMap ?: false
             )
         )
 
         return JSONObject().apply {
             put("hash", stat.hash)
             put("title", stat.title)
+            put("activeFileId", resolvedFileId)
+            put("thermalStatus", thermalStatus)
             put("stat", stat.stat)
             put("statString", stat.statString)
             put("downloadBps", stat.downloadSpeedBps)
@@ -1636,6 +1835,8 @@ class RelayGatewayServer(
         private const val MAX_HEADER_LINE_BYTES = 8 * 1024
         private const val MAX_REQUEST_BODY_BYTES = 1024 * 1024
         private const val PROBE_BYTES = 256 * 1024
+        private const val STREAM_COPY_BUFFER_BYTES = 128 * 1024
+        private const val STREAM_SEND_BUFFER_BYTES = 512 * 1024
         const val MAX_SPEEDTEST_BYTES: Long = 64L * 1024L * 1024L
 
         private val SPEEDTEST_BUFFER = ByteArray(64 * 1024) { i -> (i and 0xFF).toByte() }

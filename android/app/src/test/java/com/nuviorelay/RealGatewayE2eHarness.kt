@@ -78,7 +78,8 @@ object RealGatewayE2eHarness {
                         activeReaderPiece = 0,
                         contiguousAheadBytes = 0L,
                         contiguousAheadPieces = 0,
-                        frontierPieceCompletePct = 10.0
+                        frontierPieceCompletePct = 10.0,
+                        hasPieceMap = true
                     )
                 } else {
                     CacheStat(
@@ -89,7 +90,8 @@ object RealGatewayE2eHarness {
                         activeReaderPiece = 0,
                         contiguousAheadBytes = 18L * 1024L * 1024L,
                         contiguousAheadPieces = 18,
-                        frontierPieceCompletePct = 100.0
+                        frontierPieceCompletePct = 100.0,
+                        hasPieceMap = true
                     )
                 }
             }
@@ -117,13 +119,13 @@ object RealGatewayE2eHarness {
             },
             diagnosticsProvider = object : DiagnosticsProvider {
                 override fun getDiagnosticsJson(): JSONObject =
-                    diagnostics.buildReportJson(security.deviceId, deviceName, RelayConfig(deviceName = deviceName), "2.0.0")
+                    diagnostics.buildReportJson(security.deviceId, deviceName, RelayConfig(deviceName = deviceName), "2.0.2")
                 override fun log(level: String, tag: String, message: String) {
                     diagnostics.log(level, tag, message)
                 }
             },
             bindAddress = InetAddress.getByName("127.0.0.1"),
-            appVersion = "2.0.0",
+            appVersion = "2.0.2",
             pingTelemetryProvider = {
                 JSONObject()
                     .put("thermalStatus", state.thermalStatus)

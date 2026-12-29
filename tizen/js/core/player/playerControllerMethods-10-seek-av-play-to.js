@@ -241,7 +241,8 @@ export function createPlayerControllerMethods10() {
           playbackEngine: failedPlaybackEngine,
           mediaErrorCode: this.lastPlaybackErrorCode,
           avplayError: timeoutError,
-          seekTimeout: true
+          seekTimeout: true,
+          seekTargetMs: normalizedTargetMs
         });
       }, AVPLAY_SEEK_TIMEOUT_MS);
 

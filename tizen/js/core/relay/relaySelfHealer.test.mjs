@@ -38,4 +38,46 @@ test("RelaySelfHealer classifies codec errors as NONE and thermal/swarm server d
   });
   assert.equal(thermal.cause, "PHONE_THERMAL_THROTTLE");
   assert.equal(thermal.action, "FAILOVER_BACKUP_PHONE");
+  assert.equal(thermal.skipPrimaryHealthCheck, true);
+});
+
+test("RelaySelfHealer rolls back failover cooldown when failover fails and prioritizes critical thermal/engine errors (Bugs #19, #20)", () => {
+  let now = 200000;
+  const healer = createRelaySelfHealer({ nowMs: () => now });
+
+  // Critical thermal must skip same-phone reconnect even if ping reports phoneHealthy: true
+  const hot = healer.decideRecovery({
+    phoneHealthy: true,
+    phoneStatus: { thermalStatus: "CRITICAL" }
+  });
+  assert.equal(hot.action, "FAILOVER_BACKUP_PHONE");
+  assert.equal(hot.skipPrimaryHealthCheck, true);
+
+  // If that failover attempt fails, cooldown must be rolled back immediately (Bug #19)
+  healer.recordFailoverOutcome({ succeeded: false });
+  now += 1000;
+  const retryFailover = healer.decideRecovery({
+    phoneHealthy: false,
+    allowLastResortReconnect: false
+  });
+  assert.equal(retryFailover.action, "FAILOVER_BACKUP_PHONE");
+
+  // Once failover succeeds, cooldown stays active
+  healer.recordFailoverOutcome({ succeeded: true });
+  now += 1000;
+  const blockedByCooldown = healer.decideRecovery({
+    phoneHealthy: false,
+    allowLastResortReconnect: false
+  });
+  assert.equal(blockedByCooldown.action, "SURFACE_ERROR");
+
+  // ENGINE_UNRESPONSIVE also bypasses primary health check after cooldown
+  now += FAILOVER_COOLDOWN_MS + 1000;
+  const unresponsive = healer.decideRecovery({
+    phoneHealthy: true,
+    phoneStatus: { engineReady: false }
+  });
+  assert.equal(unresponsive.cause, "ENGINE_UNRESPONSIVE");
+  assert.equal(unresponsive.action, "FAILOVER_BACKUP_PHONE");
+  assert.equal(unresponsive.skipPrimaryHealthCheck, true);
 });

@@ -36,6 +36,21 @@ export function createTizenStreamingServerResolverMethods01() {
     return Boolean((relaySettings.pairedPhones || []).length > 0 || relaySettings.engineMode === "EXTERNAL");
   };
 
+  const parseOptionalInt = (value, min, fallback) => {
+    if (value === null || value === undefined) {
+      return fallback;
+    }
+    const text = String(value).trim();
+    if (!text) {
+      return fallback;
+    }
+    const parsed = Number(text);
+    if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < min) {
+      return fallback;
+    }
+    return parsed;
+  };
+
   return {
     isRelayActive() {
       return Platform.isTizen() && isRelayEnabled();
@@ -79,7 +94,7 @@ export function createTizenStreamingServerResolverMethods01() {
           return {
             kind: TIZEN_STREAMING_KIND,
             infoHash: normalizeInfoHash(state.infoHash),
-            fileIdx: Number.isFinite(Number(state.fileIdx)) ? Number(state.fileIdx) : -1,
+            fileIdx: parseOptionalInt(state.fileIdx, 0, -1),
             playbackUrl,
             baseUrl: String(state.baseUrl || "").trim(),
             baseUrlKind: "nuvio-relay",
@@ -96,7 +111,7 @@ export function createTizenStreamingServerResolverMethods01() {
         return {
           kind: TIZEN_STREAMING_KIND,
           infoHash: normalizeInfoHash(state.infoHash),
-          fileIdx: Number.isFinite(Number(state.fileIdx)) ? Number(state.fileIdx) : -1,
+          fileIdx: parseOptionalInt(state.fileIdx, 0, -1),
           playbackUrl,
           baseUrl: normalizeBaseUrl(state.baseUrl || ""),
           baseUrlKind: "local-service",
@@ -227,20 +242,21 @@ export function createTizenStreamingServerResolverMethods01() {
         }
         const magnetUri = getMagnetUri(stream);
         const trackerSources = getTrackerSources(stream, magnetUri);
-        const explicitFileIdx = Number(
-          stream.fileIdx ?? stream.raw?.fileIdx ?? stream.clientResolve?.fileIdx ?? stream.raw?.clientResolve?.fileIdx
+        const explicitFileIdx = parseOptionalInt(
+          stream.fileIdx ?? stream.raw?.fileIdx ?? stream.clientResolve?.fileIdx ?? stream.raw?.clientResolve?.fileIdx,
+          { min: 0, fallback: -1 }
         );
-        const hasExplicitFileIdx = Number.isFinite(explicitFileIdx) && explicitFileIdx >= 0;
-        const season = Number(context?.season);
-        const episode = Number(context?.episode);
+        const hasExplicitFileIdx = explicitFileIdx >= 0;
+        const season = parseOptionalInt(context?.season, { min: 0, fallback: null });
+        const episode = parseOptionalInt(context?.episode, { min: 1, fallback: null });
         const needsCreate = !hasExplicitFileIdx || trackerSources.length > 0;
         const createJson = needsCreate
           ? await createTorrent(baseUrl, {
               infoHash,
               fileIdx: explicitFileIdx,
               trackerSources,
-              season: Number.isFinite(season) ? season : null,
-              episode: Number.isFinite(episode) ? episode : null
+              season,
+              episode
             })
           : { infoHash, fileIdx: explicitFileIdx };
         const fileIdx = selectFileIdx(stream, createJson);

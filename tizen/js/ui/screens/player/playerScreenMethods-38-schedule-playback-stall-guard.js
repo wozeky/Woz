@@ -162,6 +162,90 @@ export function createPlayerScreenMethods38() {
             });
             return;
           }
+          const currentCandidate = this.getStreamCandidateByUrl(this.activePlaybackUrl) || this.getCurrentStreamCandidate();
+          const isNuvioRelay =
+            currentCandidate?.tizenP2p?.baseUrlKind === "nuvio-relay" ||
+            currentCandidate?.raw?.tizenP2p?.baseUrlKind === "nuvio-relay";
+          if (isNuvioRelay) {
+            internals.RelayPlaybackCoordinator?.recordPlaybackStall?.(currentCandidate);
+            if (
+              !this.relayFailoverInFlight &&
+              typeof internals.RelayPlaybackCoordinator?.checkActivePhoneHealth === "function" &&
+              typeof internals.RelayPlaybackCoordinator?.tryFailoverOnDisconnect === "function"
+            ) {
+              const mountToken = this.playerMountToken;
+              const phoneHealthy = await internals.RelayPlaybackCoordinator.checkActivePhoneHealth(currentCandidate).catch(() => false);
+              if (!this.isActiveMountToken(mountToken)) {
+                return;
+              }
+              if (!phoneHealthy) {
+                const decision =
+                  typeof internals.RelaySelfHealer?.decideRecovery === "function"
+                    ? internals.RelaySelfHealer.decideRecovery({
+                        mediaErrorCode: 2,
+                        avplayError: "PLAYER_ERROR_STALL",
+                        errorDetail: "mid-playback stall with unhealthy relay phone",
+                        torrentStat: internals.RelayPlaybackCoordinator.getLastTorrentStat?.() || null,
+                        phoneStatus: internals.RelayPlaybackCoordinator.getLastPhoneStatus?.() || null,
+                        phoneHealthy: false,
+                        allowLastResortReconnect: false
+                      })
+                    : { action: "FAILOVER_BACKUP_PHONE", skipPrimaryHealthCheck: true };
+                if (decision.action === "FAILOVER_BACKUP_PHONE") {
+                  this.relayFailoverInFlight = true;
+                  try {
+                    const resumeSeconds = Math.max(0, Number(this.getPlaybackCurrentSeconds?.() || 0));
+                    const failover = await internals.RelayPlaybackCoordinator.tryFailoverOnDisconnect(
+                      currentCandidate,
+                      resumeSeconds,
+                      { skipHealthCheck: Boolean(decision.skipPrimaryHealthCheck) }
+                    );
+                    const succeeded = failover?.status === "failover" && Boolean(failover.stream?.url);
+                    internals.RelaySelfHealer?.recordFailoverOutcome?.({ succeeded });
+                    if (succeeded && this.isActiveMountToken(mountToken)) {
+                      if (currentCandidate && failover.stream !== currentCandidate) {
+                        Object.assign(currentCandidate, failover.stream);
+                        this.streamCandidates = (this.streamCandidates || []).map((entry) =>
+                          entry.id === currentCandidate.id ? { ...entry, ...failover.stream } : entry
+                        );
+                      }
+                      if (failover.resumeSeconds > 0) {
+                        this.pendingPlaybackRestore = {
+                          timeSeconds: failover.resumeSeconds,
+                          paused: this.paused,
+                          attempts: 0,
+                          lastAttemptAt: 0
+                        };
+                      }
+                      const preferredAvPlayEngine =
+                        typeof PlayerController.getPlatformAvplayEngineName === "function"
+                          ? PlayerController.getPlatformAvplayEngineName()
+                          : undefined;
+                      this.lastPlaybackErrorAt = 0;
+                      this.loadingVisible = true;
+                      this.updateLoadingVisibility?.();
+                      void this.playStreamByUrl(failover.stream.url, {
+                        preservePanel: true,
+                        preservePlaybackState: true,
+                        preservePlaybackRecoveryState: true,
+                        resetSilentAudioState: false,
+                        preservePendingRestore: true,
+                        recoveryPositionSeconds: failover.resumeSeconds,
+                        ...(preferredAvPlayEngine && Environment.isTizen?.() ? { forceEngine: preferredAvPlayEngine } : {}),
+                        sourceCandidate: failover.stream,
+                        mountToken
+                      });
+                      return;
+                    }
+                  } catch (_) {
+                    internals.RelaySelfHealer?.recordFailoverOutcome?.({ succeeded: false });
+                  } finally {
+                    this.relayFailoverInFlight = false;
+                  }
+                }
+              }
+            }
+          }
           if (this.recoverValidatedPlaybackOnStall()) {
             return;
           }

@@ -1436,6 +1436,8 @@ function createPluginHttpServer(options) {
         var ifaces = osMod.networkInterfaces ? osMod.networkInterfaces() : {};
         var list = [];
         var names = Object.keys(ifaces || {});
+        var virtualRe = /^(?:tun|tap|wg|tailscale|zt|p2p|docker|br-|veth|virbr|vmnet|vboxnet|utun|dummy|rmnet|ccmni)/i;
+        var preferredRe = /^(?:eth|en|wlan|wl|wifi)/i;
         for (var ni = 0; ni < names.length; ni += 1) {
           var ifaceName = names[ni];
           var addrs = ifaces[ifaceName] || [];
@@ -1446,13 +1448,27 @@ function createPluginHttpServer(options) {
             if (family !== "IPv4" && family !== "4") continue;
             var ipStr = String(info.address || "");
             if (!/^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(ipStr)) continue;
+            var ifaceRank = 1;
+            if (virtualRe.test(ifaceName)) {
+              ifaceRank = 3;
+            } else if (preferredRe.test(ifaceName)) {
+              ifaceRank = 0;
+            }
             list.push({
               iface: ifaceName,
               ip: ipStr,
               netmask: String(info.netmask || "255.255.255.0"),
-              cidr: info.cidr ? String(info.cidr) : ""
+              cidr: info.cidr ? String(info.cidr) : "",
+              _rank: ifaceRank
             });
           }
+        }
+        list.sort(function (a, b) {
+          if (a._rank !== b._rank) return a._rank - b._rank;
+          return String(a.iface || "").localeCompare(String(b.iface || ""));
+        });
+        for (var li = 0; li < list.length; li += 1) {
+          delete list[li]._rank;
         }
         send(response, 200, {
           returnValue: true,

@@ -130,6 +130,9 @@ export function createPlayerScreenMethods34() {
           }
           this.engineFsStartupErrorRetries = 0;
           this.lastEngineFsStartupErrorStats = null;
+          if (nextEngineFsState?.baseUrlKind === "nuvio-relay") {
+            internals.RelaySelfHealer?.reset?.();
+          }
         }
 
         const preservePresentedPlaybackFrame = Boolean(preservePlaybackRecoveryState && this.hasPresentedPlaybackFrame);

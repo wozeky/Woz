@@ -164,4 +164,26 @@ class StreamHealthEngineTest {
             StreamHealthEngine.diagnose(true, "OK", false, 10, 20, 50, 8e6, 0.0, 2e6, 20.0, -1.0, 0.0, 60.0, false, 10.0, 5.0, 1).cause
         )
     }
+
+    @Test
+    fun zeroContiguousAheadDoesNotFallbackToTotalCacheBytes() {
+        val engine = StreamHealthEngine()
+        val snap = engine.recordAndEvaluate(
+            StreamSampleInput(
+                hash = "zero-runway",
+                nowMs = 2_000L,
+                downloadBps = 2_000_000L,
+                fileSizeBytes = 10_800_000_000L,
+                ebmlDurationSec = 3_600.0,
+                cacheFilledBytes = 74_550_000L, // Would have looked like ~19.88s runway if misused!
+                cacheCapacityBytes = 192L * 1024L * 1024L,
+                activeReaderPiece = 10,
+                contiguousAheadBytes = 0L,
+                contiguousAheadPieces = 0,
+                hasContiguousMeasurement = true,
+                activeStreams = 1
+            )
+        )
+        assertEquals(0.0, snap.contiguousRunwaySec, 0.001)
+    }
 }

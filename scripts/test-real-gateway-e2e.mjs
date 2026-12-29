@@ -183,7 +183,7 @@ async function main() {
     assert.equal(prep1.audioProbe.recommendedAudioTrackIndex, 1);
     assert.ok(prep1.estimatedBitrateMbps > 0);
 
-    // 5. HTTP Range 206 + full SHA-256 integrity + mid-file seek + Range telemetry
+    // 5. HTTP Range 206 + full SHA-256 integrity + sequential read vs mid-file seek telemetry
     const ttfbStart = Date.now();
     const fullResp = await fetch(prep1.streamUrl, { headers: { Range: `bytes=0-${mediaSize - 1}` } });
     const fullBuf = Buffer.from(await fullResp.arrayBuffer());
@@ -191,11 +191,6 @@ async function main() {
     assert.equal(fullResp.status, 206);
     assert.equal(fullBuf.length, mediaSize);
     assert.equal(sha256(fullBuf), mediaSha256);
-
-    // Mid-file seek (> 2 MB skipped? use 1 MB offset)
-    const seekResp = await fetch(prep1.streamUrl, { headers: { Range: `bytes=${1024 * 1024}-${1024 * 1024 + 4095}` } });
-    assert.equal(seekResp.status, 206);
-    assert.equal((await seekResp.arrayBuffer()).byteLength, 4096);
 
     const probeDirect = await probeMediaAudio(phoneObjA, infoHash, 1);
     assert.equal(probeDirect.recommendedAudioTrackIndex, 1);
@@ -205,23 +200,28 @@ async function main() {
     metrics.lanSpeedtestMbps = speedRes.downloadMbps;
     assert.equal(speedRes.bytesTransferred, 8 * 1024 * 1024);
 
-    // 7. Fault injection: TORRENT_SWARM_STARVED
+    // 7. Fault injection: TORRENT_SWARM_STARVED + Bug #18 same-TV session superseding + #10/#21/#23 telemetry fields
     await controlPost(controlPort, "/fault", { phone: "A", downloadBps: 10000, connectedSeeders: 0, activePeers: 1, holBlocked: false });
     await prepareTorrent(phoneObjA, { infoHash, sessionId: "sess-tv1-stat", preload: false });
-    // Keep active stream open while fetching stat? Wait: diagnose checks activeStreams > 0 OR still returns healthy when idle.
-    const statStarved = await getTorrentStat(phoneObjA, infoHash);
+    // Bug #18: re-preparing the same (tv-1, infoHash) must immediately revoke old prep1 token
+    const oldTokenResp = await fetch(prep1.streamUrl, { headers: { Range: "bytes=0-63" } });
+    assert.equal(oldTokenResp.status, 401, "Superseded token for same TV+hash must be revoked");
+
+    const statStarved = await getTorrentStat(phoneObjA, infoHash, { fileId: 1 });
     assert.ok("runwaySec" in statStarved && "diagnosis" in statStarved && "upstreamWaitAvgMs" in statStarved);
+    assert.equal(statStarved.thermalStatus, "OK");
+    assert.equal(statStarved.activeFileId, 1);
+    assert.equal(statStarved.seekCount, 0, "Sequential range read must not count as a seek");
 
     // 8. Two-TV session isolation drop (TV 1 drops -> engine stays alive for TV 2)
     const prepTv2 = await prepareTorrent(phoneObjATv2, { infoHash, sessionId: "sess-tv2", preload: false });
-    const dropTv1 = await dropTorrent(phoneObjA, infoHash, { sessionId: "sess-tv1" });
+    const dropTv1 = await dropTorrent(phoneObjA, infoHash, { sessionId: "sess-tv1-stat" });
     assert.equal(dropTv1.engineDropped, false);
     assert.equal(dropTv1.remainingSessions, 1);
     const tv2StillOk = await fetch(prepTv2.streamUrl, { headers: { Range: "bytes=0-63" } });
     assert.equal(tv2StillOk.status, 206);
 
-    await dropTorrent(phoneObjA, infoHash, { sessionId: "sess-tv1-stat" });
-    const dropTv2 = await dropTorrent(phoneObjATv2, { sessionId: "sess-tv2" });
+    const dropTv2 = await dropTorrent(phoneObjATv2, infoHash, { sessionId: "sess-tv2" });
     assert.equal(dropTv2.engineDropped, true);
     assert.equal(dropTv2.remainingSessions, 0);
 

@@ -78,6 +78,9 @@ test("plugin-http.cjs serves /relay-network-info and /relay-discover against rea
     assert.equal(netInfo.status, 200);
     assert.equal(netInfo.json.returnValue, true);
     assert.ok(Array.isArray(netInfo.json.interfaces));
+    for (const iface of netInfo.json.interfaces) {
+      assert.equal("_rank" in iface, false, "Internal _rank property must not leak in response");
+    }
 
     const disc = await httpJson(`${baseUrl}/relay-discover`, {
       method: "POST",

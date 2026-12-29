@@ -55,7 +55,8 @@ data class CacheStat(
     val activeReaderPiece: Int = -1,
     val contiguousAheadBytes: Long = 0L,
     val contiguousAheadPieces: Int = 0,
-    val frontierPieceCompletePct: Double = 0.0
+    val frontierPieceCompletePct: Double = 0.0,
+    val hasPieceMap: Boolean = false
 )
 
 class TorrServerClient(
@@ -360,14 +361,35 @@ class TorrServerClient(
                     Regex("(?i)(?:^|[^a-z0-9])s0*${season}[ ._-]*e\\d+[ ._-]*(?:-|to)?[ ._-]*e?0*${episode}(?:[^0-9]|$)"),
                     // 2x05 format
                     Regex("(?i)(?:^|[^0-9])0*${season}x0*${episode}(?:[^0-9]|$)"),
-                    // Season folder + episode file (e.g., "Season 2/05.mkv", "S02/E05.mkv")
-                    Regex("(?i)(?:season[ ._-]*0*${season}|s0*${season})[\\\\/].*(?:^|[\\\\/ ._-])(?:e|ep|episode)?[ ._-]*0*${episode}(?:[^0-9]|$)")
+                    // Season folder + episode file (e.g., "Season 2/05.mkv", "S02/E05.mkv", "Season 02/Ep 05 - Title.mkv")
+                    // Handled separately below so the slash delimiter is not consumed twice.
                 )
                 for (pattern in epPatterns) {
                     val matches = pool.filter { pattern.containsMatchIn(it.path) }
                     if (matches.isNotEmpty()) {
                         return matches.maxByOrNull { it.length }
                     }
+                }
+                val seasonFolderRegex = Regex("(?i)(?:^|[\\\\/])(?:season[ ._-]*0*${season}|s0*${season})[\\\\/](.+)$")
+                val taggedEpRegex = Regex("(?i)(?:^|[\\\\/ ._\\[\\(-])(?:e|ep|episode)[ ._-]*0*${episode}(?:[^0-9]|$)")
+                val techTokensRegex = Regex(
+                    "(?i)(?:^|(?<=[^a-z0-9]))(?:2160p|1080p|720p|480p|576p|4k|8k|hdr10\\+?|hdr|dv|dovi|10bit|8bit|x264|x265|h\\.?264|h\\.?265|hevc|av1|ddp?[ ._-]*[257]\\.[01]|aac[ ._-]*[257]\\.[01]|[257]\\.[01](?:ch)?|flac|dts|truehd|atmos)(?=$|[^a-z0-9])"
+                )
+                val bareEpRegex = Regex("(?i)(?:^|[ ._\\[\\(-])0*${episode}(?:$|[ ._\\)\\]-])")
+                val folderMatched = pool.mapNotNull { file ->
+                    val afterSeasonSlash = seasonFolderRegex.find(file.path)?.groupValues?.get(1) ?: return@mapNotNull null
+                    val fileNameOnly = afterSeasonSlash.substringAfterLast('/').substringAfterLast('\\')
+                    val stem = fileNameOnly.substringBeforeLast('.', missingDelimiterValue = fileNameOnly)
+                    val cleanedStem = techTokensRegex.replace(stem, " ")
+                    when {
+                        taggedEpRegex.containsMatchIn(afterSeasonSlash) -> file to 2
+                        bareEpRegex.containsMatchIn(cleanedStem) -> file to 1
+                        else -> null
+                    }
+                }
+                if (folderMatched.isNotEmpty()) {
+                    val bestPriority = folderMatched.maxOf { it.second }
+                    return folderMatched.filter { it.second == bestPriority }.maxByOrNull { it.first.length }?.first
                 }
             }
 
@@ -422,6 +444,7 @@ class TorrServerClient(
             var contiguousAheadPieces = 0
             var frontierCompletePct = 0.0
 
+            val hasPieceMap = (piecesObj != null) || (activeReaderPiece >= 0)
             if (activeReaderPiece >= 0 && piecesObj != null) {
                 var idx = activeReaderPiece
                 val maxSteps = if (piecesCount > 0) piecesCount else 10_000
@@ -447,8 +470,8 @@ class TorrServerClient(
                         break
                     }
                 }
-            } else if (piecesObj == null && filled > 0L) {
-                // Backward compatibility for minimal cache JSON responses without piece map
+            } else if (!hasPieceMap && filled > 0L) {
+                // Backward compatibility for minimal cache JSON responses without piece map or reader info
                 contiguousAheadBytes = filled
             }
 
@@ -461,7 +484,8 @@ class TorrServerClient(
                 activeReaderPiece = activeReaderPiece,
                 contiguousAheadBytes = contiguousAheadBytes,
                 contiguousAheadPieces = contiguousAheadPieces,
-                frontierPieceCompletePct = frontierCompletePct
+                frontierPieceCompletePct = frontierCompletePct,
+                hasPieceMap = hasPieceMap
             )
         }
 
