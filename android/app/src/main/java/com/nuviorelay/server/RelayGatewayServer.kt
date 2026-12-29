@@ -478,6 +478,41 @@ class RelayGatewayServer(
         return closed
     }
 
+    // Best effort only. AVPlay still seeks by time, never by this approximate VBR offset.
+    private fun warmPosition(handle: PreloadHandle, fileName: String, window: LongRange) {
+        if (handle.cancelled.get() || activePreloads[handle.hash] !== handle || activeStreams.get() != 0) return
+        val thermal = pingTelemetryProvider().optString("thermalStatus", "OK")
+        if (thermal in setOf("SEVERE", "CRITICAL", "EMERGENCY", "SHUTDOWN")) return
+        val url = engineBackend.buildStreamUrl(handle.hash, handle.fileId, fileName)
+        val conn = URL(url).openConnection() as HttpURLConnection
+        try {
+            handle.conn = conn
+            if (handle.cancelled.get() || activePreloads[handle.hash] !== handle) return
+            conn.instanceFollowRedirects = false
+            conn.connectTimeout = 1500
+            conn.readTimeout = 3000
+            conn.setRequestProperty("Range", "bytes=${window.first}-${window.last}")
+            conn.setRequestProperty("Accept-Encoding", "identity")
+            conn.setRequestProperty("Connection", "close")
+            val deadline = System.nanoTime() + 6_000_000_000L
+            if (conn.responseCode != 206) return
+            if (conn.getHeaderField("Content-Range")?.startsWith("bytes ${window.first}-") != true) return
+            val buffer = ByteArray(64 * 1024)
+            var remaining = window.last - window.first + 1L
+            conn.inputStream.use { input ->
+                while (remaining > 0 && !handle.cancelled.get() && running.get() &&
+                    activeStreams.get() == 0 && System.nanoTime() < deadline) {
+                    val count = input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
+                    if (count <= 0) break
+                    remaining -= count.toLong()
+                }
+            }
+        } finally {
+            handle.conn = null
+            conn.disconnect()
+        }
+    }
+
     private fun cancelPreloadHandle(handle: PreloadHandle) {
         handle.cancelled.set(true)
         val conn = handle.conn
@@ -1045,6 +1080,7 @@ class RelayGatewayServer(
         }
         val title = json.optString("title", "").trim().ifEmpty { null }
         val shouldPreload = json.optBoolean("preload", true)
+        val playbackFraction = json.optDouble("playbackFraction", Double.NaN)
 
         val infoHash = rawHash.ifEmpty { extractInfoHashFromMagnet(magnetUri) }
         if (infoHash.isBlank()) {
@@ -1171,7 +1207,10 @@ class RelayGatewayServer(
                             }
                         }
                     }
+                    val window = prewarmRange(chosenFile?.length ?: 0L, playbackFraction)
+                    if (window != null) warmPosition(preloadHandle, fileName, window)
                 } catch (_: Exception) {
+                    // Losing a speculative read must not interrupt the current player.
                 } finally {
                     activePreloads.remove(resolvedHash, preloadHandle)
                 }
@@ -1671,6 +1710,7 @@ class RelayGatewayServer(
             put("mpcDlBps", health.mpcDlBps.toLong())
             put("estimatedBitrateMbps", kotlin.math.round(health.estimatedBitrateMbps * 100.0) / 100.0)
             put("bitrateSource", health.bitrateSource)
+            put("runwayMeasured", cache?.hasPieceMap == true && cache.activeReaderPiece >= 0 && cache.readers.size == 1)
             put("runwaySec", kotlin.math.round(health.contiguousRunwaySec * 10.0) / 10.0)
             put("predictedStallSec", if (health.predictedStallSec >= 0.0) kotlin.math.round(health.predictedStallSec * 10.0) / 10.0 else -1.0)
             put("headOfLineBlocked", health.headOfLineBlocked)
@@ -1833,6 +1873,16 @@ class RelayGatewayServer(
     }
 
     companion object {
+        internal fun prewarmRange(size: Long, fraction: Double): LongRange? {
+            if (!fraction.isFinite() || fraction <= 0.0 || fraction >= 1.0 || size <= 0L) return null
+            val mib = 1024L * 1024L
+            val center = (size * fraction).toLong().coerceAtMost(size - 1)
+            if (center < 4 * mib) return null // Covered by the normal header preload.
+            val start = center - mib
+            val length = minOf(4 * mib, size - start)
+            return start..(start + (length - 1L))
+        }
+
         private const val TAG = "Gateway"
         const val PROTOCOL_VERSION = 1
         const val API_REVISION = 2

@@ -686,6 +686,20 @@ class RelayGatewayServerTest {
         assertEquals(0L, t.snapshot("season", 2).rangeRequestCount)
     }
 
+    @Test
+    fun prewarmRangeIsBoundedAndRejectsUnknownPlaybackPosition() {
+        val size = 64L * 1024 * 1024 * 1024
+        val mib = 1024L * 1024
+        for (fraction in listOf(-1.0, 0.0, 1.0, Double.NaN, Double.POSITIVE_INFINITY)) {
+            assertTrue(RelayGatewayServer.prewarmRange(size, fraction) == null)
+        }
+        assertTrue(RelayGatewayServer.prewarmRange(0, 0.5) == null)
+        val window = requireNotNull(RelayGatewayServer.prewarmRange(size, 0.5))
+        assertEquals(size / 2 - mib, window.first)
+        assertEquals(4 * mib, window.last - window.first + 1)
+        assertEquals(size - 1, RelayGatewayServer.prewarmRange(size, 0.9999999)?.last)
+    }
+
     private fun buildMinimalMkvProbePayload(codecId: String, channels: Int): ByteArray {
         fun elem(id: ByteArray, body: ByteArray): ByteArray {
             val out = ByteArrayOutputStream()

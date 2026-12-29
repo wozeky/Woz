@@ -419,6 +419,7 @@ export async function prepareTorrent(
     title = "",
     hintFilename = "",
     sessionId = "",
+    playbackFraction = null,
     preload = true
   } = {},
   { timeoutMs = 45000, fetchImpl } = {}
@@ -435,6 +436,9 @@ export async function prepareTorrent(
     title: String(title || "").trim(),
     preload: preload !== false
   };
+  if (Number.isFinite(playbackFraction) && playbackFraction > 0 && playbackFraction < 1) {
+    payload.playbackFraction = playbackFraction;
+  }
   if (hintFilename && String(hintFilename).trim()) {
     payload.hintFilename = String(hintFilename).trim();
   }

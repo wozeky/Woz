@@ -167,6 +167,8 @@ export function createPlayerScreenMethods38() {
             currentCandidate?.tizenP2p?.baseUrlKind === "nuvio-relay" ||
             currentCandidate?.raw?.tizenP2p?.baseUrlKind === "nuvio-relay";
           if (isNuvioRelay) {
+            const stalledRelayUrl = this.activePlaybackUrl;
+            internals.RelaySelfHealer?.rejectPlayback?.(stalledRelayUrl);
             internals.RelayPlaybackCoordinator?.recordPlaybackStall?.(currentCandidate);
             if (
               !this.relayFailoverInFlight &&
@@ -201,8 +203,10 @@ export function createPlayerScreenMethods38() {
                       { skipHealthCheck: Boolean(decision.skipPrimaryHealthCheck) }
                     );
                     const succeeded = failover?.status === "failover" && Boolean(failover.stream?.url);
-                    internals.RelaySelfHealer?.recordFailoverOutcome?.({ succeeded });
-                    if (succeeded && this.isActiveMountToken(mountToken)) {
+                    if (!this.isActiveMountToken(mountToken) || this.activePlaybackUrl !== stalledRelayUrl) return;
+                    if (!succeeded) internals.RelaySelfHealer?.recordFailoverOutcome?.({ succeeded: false });
+                    if (succeeded) {
+                      internals.RelaySelfHealer?.awaitPlayback?.(failover.stream.url, failover.resumeSeconds);
                       if (currentCandidate && failover.stream !== currentCandidate) {
                         Object.assign(currentCandidate, failover.stream);
                         this.streamCandidates = (this.streamCandidates || []).map((entry) =>

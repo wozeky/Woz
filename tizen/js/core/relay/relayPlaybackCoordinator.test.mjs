@@ -826,3 +826,25 @@ for (const method of ["tryFailoverOnDisconnect", "reconnectSamePhone"]) {
     assert.ok(dropped.id && dropped.id !== next.stream.tizenP2p.sessionId);
   });
 }
+
+test("prewarm carries only the active URL's playback fraction", async () => {
+  const { coordinator, deps, start } = simulation();
+  const { stream } = await start();
+  coordinator.updatePlaybackPosition(stream.url, 600, 2400);
+  coordinator.updatePlaybackPosition("unrelated", 10, 100);
+  let fraction;
+  try {
+    await coordinator.getActiveTorrentStat({
+      store: deps.store, pingImpl: deps.pingPhone,
+      getTorrentStatImpl: async () => ({ thermalStatus: "SEVERE", activePeers: 3 }),
+      prepareImpl: async (phone, request) => {
+        fraction = request.playbackFraction;
+        return deps.prepareTorrent(phone, request);
+      }
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(fraction, 0.25);
+  } finally {
+    coordinator.clearActiveSession();
+  }
+});

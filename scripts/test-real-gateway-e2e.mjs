@@ -245,13 +245,25 @@ async function main() {
 
     // 10. Mid-stream disconnect failover (restore Phone A as active, then stop Phone A -> failover to Phone B)
     await controlPost(controlPort, "/fault", { phone: "A", thermalStatus: "OK", engineReady: true });
+    const stale = await coordinator.tryFailoverOnDisconnect(
+      { infoHash, tizenP2p: { baseUrlKind: "nuvio-relay", relayDeviceId: phoneA.deviceId, infoHash, fileIdx: 0 } },
+      742, { store }
+    );
+    assert.equal(stale.reason, "superseded");
+    assert.equal(coordinator.getActiveSession().phone.deviceId, phoneB.deviceId);
+    await coordinator.releaseActiveTorrent(infoHash);
+    const primary = await coordinator.resolveTorrentStream(
+      { infoHash, fileIdx: 0 }, {},
+      { store, findReadyPairedPhone: async () => ({ selected: phoneObjA }) }
+    );
+    assert.equal(primary.phone.deviceId, phoneA.deviceId);
+    const firstRange = await fetch(primary.stream.url, { headers: { Range: "bytes=0-4095" } });
+    assert.equal(firstRange.status, 206);
+    assert.equal((await firstRange.arrayBuffer()).byteLength, 4096);
     const failStart = Date.now();
     await controlPost(controlPort, "/stop-phone", { phone: "A" });
     const failover = await coordinator.tryFailoverOnDisconnect(
-      {
-        infoHash,
-        tizenP2p: { baseUrlKind: "nuvio-relay", relayDeviceId: phoneA.deviceId, relayDeviceName: phoneA.deviceName, infoHash, fileIdx: 0 }
-      },
+      primary.stream,
       742,
       { store, findReadyPairedPhone: async () => ({ selected: phoneObjB, online: [phoneObjB] }) }
     );
@@ -259,6 +271,10 @@ async function main() {
     assert.equal(failover.status, "failover");
     assert.equal(failover.resumeSeconds, 742);
     assert.equal(failover.stream.tizenP2p.relayDeviceId, phoneB.deviceId);
+
+    const nextRange = await fetch(failover.stream.url, { headers: { Range: "bytes=4096-8191" } });
+    assert.equal(nextRange.status, 206);
+    assert.deepEqual(Buffer.from(await nextRange.arrayBuffer()), fullBuf.subarray(4096, 8192));
 
     // 11. Diagnostics redaction check
     const report = buildDiagnosticReport({

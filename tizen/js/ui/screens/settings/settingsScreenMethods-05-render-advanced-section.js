@@ -1,3 +1,8 @@
+import { getLatestAppUpdateWithRetry } from "../../../core/update/appUpdateService.js";
+import {
+  activateReadyUpdate, automaticUpdatesEnabled, getReadyUpdate, isSelfUpdateSupported,
+  isUpdateStaged, setAutomaticUpdates, stageSelfUpdate
+} from "../../../core/update/tizenSelfUpdate.js";
 import * as internals from "./settingsScreenContext.js";
 import { CalendarRepository } from "../../../data/repository/calendarRepository.js";
 import { NO_NEXT_UP_SEEDS_STORAGE_KEY, OLDER_NEXT_UP_CHECKS_STORAGE_KEY } from "../home/continueWatchingStability.js";
@@ -155,12 +160,81 @@ export function createSettingsScreenMethods05() {
         this.startStreamSpeedTest();
       });
 
+      let relayUpdates = "";
+      const version = globalThis.NuvioUpdateLoader?.running;
+      if (version) {
+        const tr = String(model.theme?.language || globalThis.navigator?.language || "").toLowerCase().startsWith("tr");
+        const local = (turkish, english) => tr ? turkish : english;
+        const supported = isSelfUpdateSupported();
+        const checkKey = "advanced:relayCheck";
+        const autoKey = "advanced:relayAuto";
+        const report = (text) => {
+          this.relayUpdateText = text;
+          const row = this.container?.querySelector?.('[data-focus-key="advanced:relayCheck"] .settings-row-subtitle');
+          if (row) row.textContent = text;
+        };
+        this.actionMap.set(autoKey, () => {
+          try {
+            setAutomaticUpdates(!automaticUpdatesEnabled());
+          } catch (_) {
+            report(local("Tercih kaydedilemedi.", "Could not save update preference."));
+          }
+        });
+        this.actionMap.set(checkKey, async () => {
+          if (this.relayUpdateBusy) return;
+          this.relayUpdateBusy = true;
+          try {
+            const release = this.relayUpdateCandidate;
+            if (!release) {
+              report(local("Sürüm denetleniyor…", "Checking for updates…"));
+              const next = await getLatestAppUpdateWithRetry({ currentVersion: version, platform: "tizen" });
+              if (!next) report(local("En güncel sürüm yüklü.", "Up to date."));
+              else if (!supported) report(local("Bu TV için imzalı kurulum gerekiyor.", "This TV requires a signed install."));
+              else if (!next.tizenPackage) report(local("TV paketi hazır değil. Tekrar dene.", "TV package unavailable. Retry later."));
+              else {
+                this.relayUpdateCandidate = next;
+                report(local("İndirmek için tekrar seç.", "Select again to download."));
+              }
+            } else if (isUpdateStaged(release.tag)) {
+              if (getReadyUpdate(release.tag)) activateReadyUpdate();
+              globalThis.location.reload();
+            } else {
+              report(local("İndiriliyor…", "Downloading…"));
+              await stageSelfUpdate(release, {
+                isBusy: () => globalThis.document?.hidden || (internals.Router?.getCurrent?.() || "settings") !== "settings",
+                onProgress: (percent) => report(local("İndiriliyor", "Downloading") + " · " + Math.round(percent) + "%")
+              });
+              report(local("Uygulamak için yeniden başlat.", "Restart to apply."));
+            }
+          } catch (error) {
+            this.relayUpdateCandidate = null;
+            report(error?.permanent
+              ? local("TV depolamasını ve kurulum uyumluluğunu kontrol et.", "Check TV storage and installer compatibility.")
+              : local("Güncelleme başarısız. Tekrar dene.", "Update failed. Try again."));
+          } finally {
+            this.relayUpdateBusy = false;
+          }
+        });
+        const next = this.relayUpdateCandidate;
+        const title = !next ? local("Güncellemeleri denetle", "Check for updates")
+          : isUpdateStaged(next.tag) ? local("Yeniden başlat", "Restart app") : local("Güncellemeyi indir", "Download update");
+        relayUpdates = `<div class="settings-group-heading"><div class="settings-group-title">Nuvio Relay</div></div>
+          <div class="settings-group-card"><div class="settings-stack">
+          ${this.renderActionRow({ focusKey: checkKey, title, value: next ? version + " → " + next.tag : version,
+            subtitle: this.relayUpdateText || local("TV uygulaması · wozeky/Woz", "TV app · wozeky/Woz") })}
+          ${supported ? this.renderToggleRow({ focusKey: autoKey, title: local("Otomatik TV güncellemeleri", "Automatic TV updates"),
+            subtitle: local("Android uygulaması ayrı güncellenir.", "Update the Android app separately."),
+            checked: automaticUpdatesEnabled() }) : ""}
+          </div></div>`;
+      }
+
       if (isEssential) {
         return `
             ${this.renderSectionHeader({
               ...SECTION_META.find((item) => item.id === "advanced"),
               subtitleKey: "experience_mode_switch_to_advanced_header_subtitle"
             })}
+            ${relayUpdates}
             <div class="settings-group-card"><div class="settings-stack">
               ${this.renderActionRow({
                 focusKey: "advanced:switchExperience",
@@ -249,6 +323,7 @@ export function createSettingsScreenMethods05() {
               })}
             </div>
           </div>
+          ${relayUpdates}
           ${this.renderNetworkTestsSection()}
           <div class="settings-group-heading">
             <div class="settings-group-title">${escapeHtml(t("advanced_section_cache", {}, "Cache"))}</div>

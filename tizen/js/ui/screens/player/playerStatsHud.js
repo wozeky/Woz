@@ -1,6 +1,7 @@
 // Android PlayerDebugStatsOverlay: the playback stats HUD in the top-left corner. Its rows and
 // wording are Android's; rows a TV runtime cannot measure (cpu, paging, thermal, network) are left
 // out, as Android leaves out every row its device cannot fill in.
+import { RelayPlaybackCoordinator } from "../../../core/relay/relayPlaybackCoordinator.js";
 import { PlayerController } from "../../../core/player/playerController.js";
 import { UsenetResolver } from "../../../core/usenet/usenetResolver.js";
 import { providerAccount } from "../../../core/usenet/usenetSourceStats.js";
@@ -96,6 +97,16 @@ export class PlayerStatsSampler {
     }
     const usenet = usenetUrl ? live : null;
     const stats = [stat("type", typeLabel), this.memoryStat(snapshot), this.bufferStat(snapshot)];
+    const relay = snapshot?.relay;
+    if (relay && now - relay.sampledAt < 12000) {
+      const low = relay.predictedStallSec >= 0 && relay.predictedStallSec < 10;
+      const ahead = relay.runwayMeasured ? fixed(relay.runwaySec, 1) + "s" : "—";
+      stats.push(stat("relay", ahead + "   " + relay.activePeers + " peers   " + (relay.thermalStatus || "—"),
+        low ? Severity.WARNING : Severity.NORMAL));
+      stats.push(stat("down / target", fixed(relay.downloadSpeed * 8 / 1e6, 1) + " / " +
+        fixed(relay.estimatedBitrateMbps, 1) + " Mbps"));
+      if (low) stats.push(stat("stall risk", fixed(relay.predictedStallSec, 1) + "s", Severity.DANGER));
+    }
     const stalled = this.stalledStat(snapshot, usenet, now);
     if (stalled) stats.push(stalled);
     stats.push(this.bitrateStat(snapshot));
@@ -423,6 +434,7 @@ export const PlayerStatsHudMethods = {
         stream.raw?.videoSize
     );
     return {
+      relay: this.currentEngineFsStream?.baseUrlKind === "nuvio-relay" ? RelayPlaybackCoordinator.getLastTorrentStat() : null,
       aheadMs:
         bufferedSeconds == null || !Number.isFinite(Number(bufferedSeconds))
           ? NaN

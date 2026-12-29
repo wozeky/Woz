@@ -7,6 +7,7 @@ export function createRelaySelfHealer({ nowMs = () => Date.now() } = {}) {
   let lastFailoverAt = 0;
   let previousFailoverAt = 0;
   let failoverPending = false;
+  let pendingPlayback = null;
   let lastDiagnosis = {
     cause: "HEALTHY",
     confidencePct: 90,
@@ -153,8 +154,37 @@ export function createRelaySelfHealer({ nowMs = () => Date.now() } = {}) {
       return { ...lastDiagnosis };
     },
 
+    // A prepare response gives us a URL, not a rendered frame. Require two moving
+    // samples near the requested position, on the same source, before committing.
+    awaitPlayback(url, resumeSeconds = 0) {
+      if (!failoverPending || !url) return;
+      pendingPlayback = { url, target: Math.max(0, Number(resumeSeconds) || 0), previous: null, since: nowMs() };
+    },
+
+    observePlayback(url, seconds, presented) {
+      const pending = pendingPlayback;
+      if (!pending || pending.url !== url) return;
+      if (nowMs() - pending.since > 30000) {
+        this.recordFailoverOutcome({ succeeded: false });
+        return;
+      }
+      if (!presented || !Number.isFinite(seconds) || seconds < 0) return;
+      if (pending.previous === null && Math.abs(seconds - pending.target) > 8) return;
+      const delta = pending.previous === null ? 0 : seconds - pending.previous;
+      if (delta > 0 && delta < 5) {
+        this.recordFailoverOutcome({ succeeded: true });
+      } else {
+        pending.previous = Math.abs(seconds - pending.target) <= 8 ? seconds : null;
+      }
+    },
+
+    rejectPlayback(url) {
+      if (pendingPlayback && pendingPlayback.url === url) this.recordFailoverOutcome({ succeeded: false });
+    },
+
     // Bug #19 fix: roll back cooldown when a failover attempt fails so backup recovery isn't locked out for 45s.
     recordFailoverOutcome({ succeeded = false } = {}) {
+      pendingPlayback = null;
       if (!succeeded && failoverPending) {
         lastFailoverAt = previousFailoverAt;
         failoverPending = false;
@@ -172,6 +202,7 @@ export function createRelaySelfHealer({ nowMs = () => Date.now() } = {}) {
     },
 
     reset() {
+      pendingPlayback = null;
       reconnectTimestamps = [];
       lastFailoverAt = 0;
       previousFailoverAt = 0;

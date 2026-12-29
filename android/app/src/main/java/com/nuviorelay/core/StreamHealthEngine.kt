@@ -374,14 +374,17 @@ class StreamHealthEngine(
             val safeAvailMb = if (availRamMb > 0L) availRamMb else 1536L
             val ramBudgetMb = (safeAvailMb / 4L).toInt().coerceIn(64, 384)
 
-            val demandMb = when {
-                estimatedBitrateMbps >= 50.0 -> 384
-                estimatedBitrateMbps >= 30.0 -> 288
-                estimatedBitrateMbps >= 15.0 -> 192
-                estimatedBitrateMbps >= 8.0 -> 128
-                else -> 96
+            // Time-based runway at the estimated demand. Keep the memory and thermal
+            // ceilings, including when a REMUX cannot fit a full minute in cache.
+            val mbps = estimatedBitrateMbps.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+            val targetSeconds = when {
+                mbps >= 45.0 -> 60
+                mbps >= 25.0 -> 50
+                mbps >= 12.0 -> 40
+                else -> 30
             }
-            var cacheMb = min(demandMb, ramBudgetMb).coerceIn(64, 384)
+            val demandMb = kotlin.math.ceil(mbps * 1_000_000.0 / 8.0 * targetSeconds / (1024 * 1024)).toInt()
+            var cacheMb = min(demandMb.coerceIn(96, 384), ramBudgetMb)
 
             var readAheadPct = when {
                 estimatedBitrateMbps >= 30.0 -> 95
@@ -401,6 +404,11 @@ class StreamHealthEngine(
                 else -> 30
             }
 
+            if (mbps >= 30.0) {
+                // Request about five seconds at startup, bounded by the engine's preload limits.
+                val fiveSecondsMb = mbps * 5.0 * 1_000_000.0 / 8.0 / (1024 * 1024)
+                preloadPct = kotlin.math.ceil(100.0 * fiveSecondsMb / cacheMb).toInt().coerceIn(8, 18)
+            }
             if (thermalAutoThrottle) {
                 when (thermalStatus.uppercase(Locale.US)) {
                     "MODERATE" -> {

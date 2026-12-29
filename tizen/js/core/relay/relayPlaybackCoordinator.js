@@ -487,7 +487,10 @@ export function createRelayPlaybackCoordinator() {
       Number(stat?.predictedStallSec) >= 0 &&
       Number(stat?.predictedStallSec) <= 8 &&
       Number(stat?.activePeers) === 0;
-    if (!criticalThermal && !imminentStallZeroPeers) {
+    const severe = thermalFromStat === "SEVERE" || thermalFromStatus === "SEVERE";
+    const fallingBehind = stat?.runwayMeasured && stat?.predictedStallSec >= 0 &&
+      stat.predictedStallSec <= 8 && stat.runwaySec < 6 && stat.headOfLineBlocked;
+    if (!criticalThermal && !severe && !imminentStallZeroPeers && !fallingBehind) {
       return false;
     }
 
@@ -512,6 +515,7 @@ export function createRelayPlaybackCoordinator() {
           targetStandby,
           {
             infoHash: targetHash,
+            playbackFraction: activeSession.playbackFraction ?? null,
             magnetUri,
             trackers,
             fileIdx: targetFileIdx,
@@ -522,7 +526,7 @@ export function createRelayPlaybackCoordinator() {
             sessionId,
             preload: true
           },
-          { timeoutMs: 12000, fetchImpl: deps.fetchImpl }
+          { timeoutMs: 18000, fetchImpl: deps.fetchImpl }
         );
         const stillCurrent =
           gen === prewarmGeneration && store.get()?.autoFailoverEnabled &&
@@ -569,6 +573,12 @@ export function createRelayPlaybackCoordinator() {
   return {
     isTorrentStream,
     isDirectHttpOrHlsStream,
+
+    updatePlaybackPosition(url, position, duration) {
+      if (!activeSession || url !== activeSession.playbackUrl) return;
+      activeSession.playbackFraction = Number.isFinite(duration) && duration > 0 &&
+        Number.isFinite(position) && position > 0 && position < duration ? position / duration : null;
+    },
 
     getActiveSession() {
       return activeSession ? { ...activeSession, phone: { ...activeSession.phone } } : null;
@@ -692,8 +702,10 @@ export function createRelayPlaybackCoordinator() {
           cacheCapacityBytes: Number(stat.cacheCapacityBytes ?? 0) || 0,
           contiguousAheadBytes: Number(stat.contiguousAheadBytes ?? 0) || 0,
           contiguousAheadPieces: Number(stat.contiguousAheadPieces ?? 0) || 0,
+          sampledAt: Date.now(),
+          runwayMeasured: stat.runwayMeasured === true,
           runwaySec: Number(stat.runwaySec ?? 0) || 0,
-          predictedStallSec: Number.isFinite(Number(stat.predictedStallSec)) ? Number(stat.predictedStallSec) : -1,
+          predictedStallSec: stat.predictedStallSec != null && Number.isFinite(Number(stat.predictedStallSec)) ? Number(stat.predictedStallSec) : -1,
           headOfLineBlocked: Boolean(stat.headOfLineBlocked),
           wastedChunkRatio: Number(stat.wastedChunkRatio ?? 0) || 0,
           estimatedBitrateMbps: Number(stat.estimatedBitrateMbps ?? 0) || 0,

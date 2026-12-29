@@ -121,6 +121,16 @@ class StreamHealthEngineTest {
     }
 
     @Test
+    fun adaptiveCacheBudgetsSecondsWithoutCrossingMemoryCeilings() {
+        val fast = StreamHealthEngine.recommendAutoSettings(4096, 80.0, "OK")
+        val slow = StreamHealthEngine.recommendAutoSettings(4096, 12.0, "OK")
+        assertEquals(384, fast.cacheMb)
+        assertTrue(slow.cacheMb < fast.cacheMb)
+        assertTrue(fast.preloadPct in 12..18)
+        assertEquals(192, StreamHealthEngine.recommendAutoSettings(4096, 80.0, "SEVERE").cacheMb)
+    }
+
+    @Test
     fun recommendAutoSettingsCapsByRamAndThermalStatus() {
         val lowRam = StreamHealthEngine.recommendAutoSettings(
             availRamMb = 400L,
