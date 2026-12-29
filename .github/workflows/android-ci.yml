@@ -94,6 +94,10 @@ jobs:
             tail -n 20 app/build/reports/lint-results-debug.txt
           fi
 
+      - name: Install Tizen JS dependencies for cross-stack E2E
+        working-directory: tizen
+        run: npm ci --ignore-scripts
+
       - name: Run real Kotlin Gateway <-> Tizen JS E2E suite
         run: node scripts/test-real-gateway-e2e.mjs
 
@@ -140,6 +144,7 @@ jobs:
           name: nuvio-relay-android-test-reports
           path: |
             android/app/build/reports/tests/
+            android/app/build/test-results/testDebugUnitTest/
             android/app/build/reports/lint-results-debug.*
           retention-days: 7
           if-no-files-found: ignore
