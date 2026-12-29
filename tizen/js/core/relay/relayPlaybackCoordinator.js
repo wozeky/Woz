@@ -888,6 +888,7 @@ export function createRelayPlaybackCoordinator() {
           pingImpl,
           statusImpl
         });
+        if (operation !== intent) return { action: "error", detail: "Superseded playback request" };
         discoveredOnline = Array.isArray(discovery?.online) && discovery.online.length
           ? discovery.online
           : (discovery?.selected ? [discovery.selected] : []);
@@ -996,6 +997,7 @@ export function createRelayPlaybackCoordinator() {
               }
             };
           } catch (error) {
+            if (operation !== intent) return { action: "error", detail: "Superseded playback request" };
             // Bug #8 fix: retry once when relay reports 503 METADATA_TIMEOUT before failing over.
             if (!retriedMetadata && error?.status === 503 && error?.serverCode === "METADATA_TIMEOUT") {
               retriedMetadata = true;
@@ -1019,6 +1021,7 @@ export function createRelayPlaybackCoordinator() {
                   pingImpl,
                   statusImpl
                 });
+                if (operation !== intent) return { action: "error", detail: "Superseded playback request" };
                 const more = Array.isArray(extra?.online) ? extra.online : (extra?.selected ? [extra.selected] : []);
                 more.forEach((p) => {
                   if (eligiblePhone(p) && !seenIds.has(p.deviceId)) {
@@ -1160,6 +1163,7 @@ export function createRelayPlaybackCoordinator() {
         pingImpl,
         statusImpl
       });
+      if (operation !== intent) return { status: "unavailable", reason: "superseded" };
       // Bug #17 fix: cascade through ALL ready backup phones instead of stopping at the first failure.
       const backups = [];
       const seenBackupIds = new Set();
@@ -1247,6 +1251,7 @@ export function createRelayPlaybackCoordinator() {
             toDeviceName: String(backupPhone.name || backupPhone.deviceId)
           };
         } catch (_) {
+          if (operation !== intent) return { status: "unavailable", reason: "superseded" };
           if (perfStore?.recordPrepareResult) {
             perfStore.recordPrepareResult(backupPhone.deviceId, { ok: false });
           }
@@ -1380,6 +1385,7 @@ export function createRelayPlaybackCoordinator() {
           resumeSeconds: Math.max(0, Number(currentSeconds) || 0)
         };
       } catch (_) {
+        if (operation !== intent) return { status: "unavailable", reason: "superseded" };
         return { status: "unavailable" };
       }
     },

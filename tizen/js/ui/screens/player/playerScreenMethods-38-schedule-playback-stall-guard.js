@@ -177,7 +177,7 @@ export function createPlayerScreenMethods38() {
             ) {
               const mountToken = this.playerMountToken;
               const phoneHealthy = await internals.RelayPlaybackCoordinator.checkActivePhoneHealth(currentCandidate).catch(() => false);
-              if (!this.isActiveMountToken(mountToken)) {
+              if (!this.isActiveMountToken(mountToken) || this.activePlaybackUrl !== stalledRelayUrl || this.relayFailoverInFlight) {
                 return;
               }
               if (!phoneHealthy) {
@@ -203,7 +203,7 @@ export function createPlayerScreenMethods38() {
                       { skipHealthCheck: Boolean(decision.skipPrimaryHealthCheck) }
                     );
                     const succeeded = failover?.status === "failover" && Boolean(failover.stream?.url);
-                    if (!this.isActiveMountToken(mountToken) || this.activePlaybackUrl !== stalledRelayUrl) return;
+                    if (!this.isActiveMountToken(mountToken) || this.activePlaybackUrl !== stalledRelayUrl || failover?.reason === "superseded") return;
                     if (!succeeded) internals.RelaySelfHealer?.recordFailoverOutcome?.({ succeeded: false });
                     if (succeeded) {
                       internals.RelaySelfHealer?.awaitPlayback?.(failover.stream.url, failover.resumeSeconds);
@@ -242,6 +242,7 @@ export function createPlayerScreenMethods38() {
                       return;
                     }
                   } catch (_) {
+                    if (!this.isActiveMountToken(mountToken) || this.activePlaybackUrl !== stalledRelayUrl) return;
                     internals.RelaySelfHealer?.recordFailoverOutcome?.({ succeeded: false });
                   } finally {
                     this.relayFailoverInFlight = false;

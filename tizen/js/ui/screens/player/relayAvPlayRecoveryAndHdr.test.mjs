@@ -159,6 +159,26 @@ test("Nuvio Relay probes real phone health on mid-playback error and reconnects 
     assert.equal(playCall?.opts?.preservePlaybackState, true);
     assert.equal(playCall?.opts?.preservePlaybackRecoveryState, true);
     assert.equal(playCall?.opts?.recoveryPositionSeconds, 412.5);
+
+    // A user can choose another film without remounting the player.
+    for (const superseded of [true, false]) {
+      internals.RelaySelfHealer.reset();
+      screen.activePlaybackUrl = refreshedUrl;
+      screen.lastPlaybackErrorAt = 0;
+      playCall = null;
+      reconnectCalled = false;
+      internals.RelayPlaybackCoordinator.reconnectSamePhone = async () => {
+        reconnectCalled = true;
+        if (superseded) return { status: "unavailable", reason: "superseded" };
+        screen.activePlaybackUrl = "https://example.invalid/new-film";
+        return { status: "reconnected", stream: { ...streamCand, url: refreshedUrl }, resumeSeconds: 412.5 };
+      };
+      await onError({ detail: { mediaErrorCode: 2, avplayError: "PLAYER_ERROR_CONNECTION_FAILED" } });
+      assert.equal(reconnectCalled, true);
+      assert.equal(playCall, null, "stale reconnect must not replay the old source");
+      assert.equal(failoverCalled, false, "stale reconnect must not start another failover");
+      assert.equal(screen.relayFailoverInFlight, false);
+    }
   } finally {
     Platform.isTizen = origIsTizen;
     PlayerController.playbackEngine = origEngine;
