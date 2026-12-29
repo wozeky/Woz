@@ -397,7 +397,14 @@ test("buildSmartHostList obeys /25 boundaries and covers all 4 slices of /22 inc
     prefix: "10.0.0",
     gateway: "10.0.0.1"
   });
-  assert.equal(slash22.length, 768);
+  assert.equal(slash22.length, 1020);
+  assert.equal(new Set(slash22).size, 1020);
+  for (const ip of ["10.0.0.255", "10.0.1.0", "10.0.3.220", "10.0.3.254"]) assert.ok(slash22.includes(ip));
+  const narrow = buildSmartHostList({ ip: "10.0.1.140", prefixLength: 25 }, {
+    pairedPhones: [{ lastIp: "10.0.1.20", ipHistory: ["10.0.1.128", "10.0.1.255"] }]
+  });
+  assert.equal(narrow.length, 125);
+  assert.ok(narrow.every((ip) => Number(ip.split(".").pop()) > 128 && !ip.endsWith(".255")));
   for (const third of [0, 1, 2, 3]) {
     assert.ok(slash22.some((ip) => ip.startsWith(`10.0.${third}.1`)), `Expected /22 slice 10.0.${third}.x to be represented`);
   }

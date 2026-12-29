@@ -103,6 +103,7 @@ class RangeTelemetryTracker {
     }
 
     private val byHash = ConcurrentHashMap<String, HashTelemetry>()
+    private val lastKeyByHash = ConcurrentHashMap<String, String>()
     @Volatile
     private var lastActiveHash: String = ""
 
@@ -117,24 +118,26 @@ class RangeTelemetryTracker {
 
     private fun normalize(hash: String): String = hash.lowercase(Locale.US).trim()
 
-    private fun entryFor(hash: String): HashTelemetry {
-        val key = normalize(hash)
+    private fun entryFor(hash: String, fileId: Int): HashTelemetry {
+        val normalized = normalize(hash)
+        val key = "$normalized:$fileId"
+        if (lastKeyByHash[normalized] != key) lastKeyByHash[normalized] = key
         if (key.isNotEmpty()) {
             lastActiveHash = key
         }
         return byHash.getOrPut(key) { HashTelemetry() }
     }
 
-    fun recordTtfb(hash: String, ms: Long) {
+    fun recordTtfb(hash: String, ms: Long, fileId: Int = -1) {
         if (ms < 0L) return
-        val h = entryFor(hash)
+        val h = entryFor(hash, fileId)
         synchronized(h.lock) {
             h.lastTtfbMs = ms
         }
     }
 
     fun recordRangeRequest(hash: String, fileId: Int, rangeHeader: String?, isHead: Boolean = false): Pair<Long?, Long> {
-        val h = entryFor(hash)
+        val h = entryFor(hash, fileId)
         var startByte: Long? = null
         var endByte: Long? = null
         if (!rangeHeader.isNullOrBlank() && rangeHeader.startsWith("bytes=", ignoreCase = true)) {
@@ -173,7 +176,7 @@ class RangeTelemetryTracker {
 
     fun recordBytesDelivered(hash: String, fileId: Int, requestSeq: Long, startByte: Long, bytesDelivered: Long) {
         if (bytesDelivered <= 0L || requestSeq <= 0L) return
-        val h = byHash[normalize(hash)] ?: return
+        val h = byHash["${normalize(hash)}:$fileId"] ?: return
         synchronized(h.lock) {
             if (h.latestRequestSeqByFile[fileId] != requestSeq) {
                 return
@@ -186,8 +189,8 @@ class RangeTelemetryTracker {
         }
     }
 
-    fun recordUpstreamWait(hash: String, ms: Double) {
-        val h = entryFor(hash)
+    fun recordUpstreamWait(hash: String, ms: Double, fileId: Int = -1) {
+        val h = entryFor(hash, fileId)
         synchronized(h.lock) {
             if (h.upstreamWaitSamples >= 200L) {
                 h.upstreamWaitSumMs *= 0.5
@@ -198,8 +201,8 @@ class RangeTelemetryTracker {
         }
     }
 
-    fun recordDownstreamWait(hash: String, ms: Double) {
-        val h = entryFor(hash)
+    fun recordDownstreamWait(hash: String, ms: Double, fileId: Int = -1) {
+        val h = entryFor(hash, fileId)
         synchronized(h.lock) {
             if (h.downstreamWaitSamples >= 200L) {
                 h.downstreamWaitSumMs *= 0.5
@@ -210,15 +213,20 @@ class RangeTelemetryTracker {
         }
     }
 
-    fun recordAbortedStream(hash: String) {
-        val h = entryFor(hash)
+    fun recordAbortedStream(hash: String, fileId: Int = -1) {
+        val h = entryFor(hash, fileId)
         synchronized(h.lock) {
             h.abortedStreamCount++
         }
     }
 
-    fun snapshot(hash: String? = null): Snapshot {
-        val targetKey = hash?.let(::normalize)?.takeIf { it.isNotEmpty() } ?: lastActiveHash
+    fun snapshot(hash: String? = null, fileId: Int? = null): Snapshot {
+        val norm = hash?.let(::normalize).orEmpty()
+        val targetKey = when {
+            norm.isEmpty() -> lastActiveHash
+            fileId != null -> "$norm:$fileId"
+            else -> lastKeyByHash[norm].orEmpty()
+        }
         val h = if (targetKey.isNotEmpty()) byHash[targetKey] else null
         if (h == null) {
             return Snapshot(0L, 0.0, 0.0, 0L, 0L, 0L)
@@ -237,8 +245,9 @@ class RangeTelemetryTracker {
 
     fun clearHash(hash: String) {
         val key = normalize(hash)
-        byHash.remove(key)
-        if (lastActiveHash == key) {
+        lastKeyByHash.remove(key)
+        byHash.keys.removeAll { it.startsWith("$key:") }
+        if (lastActiveHash.startsWith("$key:")) {
             lastActiveHash = ""
         }
     }
@@ -274,7 +283,8 @@ class RelayGatewayServer(
     @Volatile
     private var lastLanSpeedBps: Long = 0L
 
-    private data class ActiveStreamHandle(
+    // Identity must stay stable in activeStreamHandles while the HTTP connection changes.
+    private class ActiveStreamHandle(
         val infoHash: String,
         val fileId: Int,
         val tvId: String,
@@ -326,6 +336,8 @@ class RelayGatewayServer(
     fun getCachedProbe(hash: String, fileId: Int): AudioProbeResult? {
         return probeCacheByFileKey["${hash.lowercase(Locale.US).trim()}:$fileId"]
     }
+
+    internal fun trackedStreamCount(): Int = activeStreamHandles.size
 
     internal fun activePreloadCount(): Int = activePreloads.size
 
@@ -1214,6 +1226,7 @@ class RelayGatewayServer(
             put("infoHash", resolvedHash)
             put("fileIdx", zeroBasedFileIdx)
             put("torrServerFileId", torrServerFileId)
+            put("fileId", torrServerFileId)
             put("indexBase", "0")
             put("mimeType", mimeType)
             put("filename", fileName)
@@ -1455,14 +1468,14 @@ class RelayGatewayServer(
                     if (read <= 0 || streamHandle.cancelled.get()) break
                     if (!recordedFirstByte) {
                         recordedFirstByte = true
-                        rangeTelemetry.recordTtfb(infoHash, System.currentTimeMillis() - reqStartMs)
+                        rangeTelemetry.recordTtfb(infoHash, System.currentTimeMillis() - reqStartMs, fileIdx)
                     }
                     // Record all samples (no >= 5ms bias) so averages reflect true latency.
-                    rangeTelemetry.recordUpstreamWait(infoHash, upstreamWaitMs)
+                    rangeTelemetry.recordUpstreamWait(infoHash, upstreamWaitMs, fileIdx)
                     val writeStartNs = System.nanoTime()
                     rawOutput.write(buf, 0, read)
                     val downstreamWaitMs = (System.nanoTime() - writeStartNs) / 1_000_000.0
-                    rangeTelemetry.recordDownstreamWait(infoHash, downstreamWaitMs)
+                    rangeTelemetry.recordDownstreamWait(infoHash, downstreamWaitMs, fileIdx)
                     totalDelivered += read.toLong()
                     recordLanBytes(read.toLong())
                     val now = System.currentTimeMillis()
@@ -1501,7 +1514,7 @@ class RelayGatewayServer(
         } finally {
             activeStreamHandles.remove(streamHandle)
             if (abortedEarly && !streamHandle.cancelled.get()) {
-                rangeTelemetry.recordAbortedStream(infoHash)
+                rangeTelemetry.recordAbortedStream(infoHash, fileIdx)
             }
             try {
                 conn?.disconnect()
@@ -1577,13 +1590,13 @@ class RelayGatewayServer(
         val normHash = stat.hash.lowercase(Locale.US).trim()
         // Bug #10 fix: resolve the active file instead of always picking the largest file.
         val activeFileId = requestedFileId?.takeIf { it > 0 }
-            ?: activeStreamHandles.firstOrNull { it.infoHash == normHash }?.fileId
+            ?: activeStreamHandles.filter { it.infoHash == normHash }.maxByOrNull { it.startedAtMs }?.fileId
             ?: activeFileIdByHash[normHash]
         val primaryFile = activeFileId?.let { id -> stat.files.firstOrNull { it.id == id } }
             ?: TorrServerClient.pickBestVideoFile(stat.files)
         val resolvedFileId = primaryFile?.id ?: activeFileId ?: -1
         val cachedProbe = if (resolvedFileId > 0) probeCacheByFileKey["$normHash:$resolvedFileId"] else null
-        val rt = rangeTelemetry.snapshot(normHash)
+        val rt = rangeTelemetry.snapshot(normHash, resolvedFileId)
         val telemetry = try {
             pingTelemetryProvider()
         } catch (_: Exception) {
@@ -1593,6 +1606,7 @@ class RelayGatewayServer(
         val health = healthEngine.recordAndEvaluate(
             StreamSampleInput(
                 hash = normHash,
+                fileId = resolvedFileId,
                 nowMs = System.currentTimeMillis(),
                 downloadBps = stat.downloadSpeedBps,
                 lanThroughputBps = getLanSpeedBps(),

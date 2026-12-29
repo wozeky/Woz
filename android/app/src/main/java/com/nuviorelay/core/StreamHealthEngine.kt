@@ -111,7 +111,8 @@ data class StreamSampleInput(
     val downstreamWaitAvgMs: Double = 0.0,
     val activeStreams: Int = 0,
     val isEvictingUnderPressure: Boolean = false,
-    val hasContiguousMeasurement: Boolean = false
+    val hasContiguousMeasurement: Boolean = false,
+    val fileId: Int = -1
 )
 
 /**
@@ -138,7 +139,8 @@ class StreamHealthEngine(
     private val states = ConcurrentHashMap<String, HashState>()
 
     fun clearHash(hash: String) {
-        states.remove(hash.lowercase(Locale.US).trim())
+        val prefix = hash.lowercase(Locale.US).trim() + ":"
+        states.keys.removeAll { it.startsWith(prefix) }
     }
 
     fun clearAll() {
@@ -147,7 +149,7 @@ class StreamHealthEngine(
 
     fun recordAndEvaluate(input: StreamSampleInput): StreamHealthSnapshot {
         val normHash = input.hash.lowercase(Locale.US).trim()
-        val st = states.getOrPut(normHash) { HashState() }
+        val st = states.getOrPut("$normHash:${input.fileId}") { HashState() }
 
         val dl = input.downloadBps.coerceAtLeast(0L).toDouble()
         val lan = input.lanThroughputBps.coerceAtLeast(0L).toDouble()

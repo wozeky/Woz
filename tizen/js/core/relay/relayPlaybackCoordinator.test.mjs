@@ -734,3 +734,95 @@ test("getActiveTorrentStat edge-triggers thermal/HOL events and recordPlaybackSt
   assert.equal(coordinator.recordPlaybackStall("p1", { perfStore }), false);
   assert.equal(stallCalls, 2);
 });
+
+function simulation() {
+  const coordinator = createRelayPlaybackCoordinator();
+  const store = makeStore();
+  const [first, second] = store.get().pairedPhones;
+  const prepared = (phone, request) => ({
+    streamUrl: `http://${phone.deviceId}.invalid/stream/test/${request.infoHash}/7/movie.mkv`,
+    torrServerFileId: 7, fileIdx: 2, sessionId: request.sessionId
+  });
+  const deps = {
+    store, skipHealthCheck: true,
+    pingPhone: async (ip) => ({ deviceId: ip === first.lastIp ? first.deviceId : second.deviceId, engineReady: true }),
+    getStatus: async () => ({ engineReady: true }),
+    findReadyPairedPhone: async ({ excludeDeviceIds }) => ({ selected: excludeDeviceIds ? second : first }),
+    prepareTorrent: async (...args) => prepared(...args),
+    dropTorrent: async () => {}
+  };
+  const start = (hash = SAMPLE_HASH) => coordinator.resolveTorrentStream({ infoHash: hash, fileIdx: 2 }, {}, deps);
+  return { coordinator, deps, first, second, prepared, start };
+}
+
+test("Android torrServerFileId reaches the very first stats request", async () => {
+  const { coordinator, deps, start } = simulation();
+  const { stream } = await start();
+  assert.equal(stream.tizenP2p.fileId, 7);
+  let id;
+  await coordinator.getActiveTorrentStat({ store: deps.store, getTorrentStatImpl: async (_, __, options) => {
+    id = options.fileId;
+    return null;
+  } });
+  assert.equal(id, 7);
+});
+
+test("cold failover rejects both the active device and a critical backup", async () => {
+  const { coordinator, deps, start, first, second } = simulation();
+  const { stream } = await start();
+  const hot = { ...second, thermalStatus: "CRITICAL" };
+  const result = await coordinator.tryFailoverOnDisconnect(stream, 5, {
+    ...deps, findReadyPairedPhone: async () => ({ selected: hot, online: [first, hot] })
+  });
+  assert.equal(result.status, "unavailable");
+  assert.equal(coordinator.getActiveSession().phone.deviceId, first.deviceId);
+});
+
+test("promoting standby invalidates the standby cache immediately", async () => {
+  const { coordinator, deps, first, second, start } = simulation();
+  const { stream } = await start();
+  const poll = async () => {
+    await coordinator.getActiveTorrentStat({
+      store: deps.store, pingImpl: deps.pingPhone, prepareImpl: deps.prepareTorrent,
+      getTorrentStatImpl: async () => ({ thermalStatus: "CRITICAL", activePeers: 5 })
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  };
+  try {
+    await poll();
+    assert.equal(coordinator.getStandbyPhone().deviceId, second.deviceId);
+    const result = await coordinator.tryFailoverOnDisconnect(stream, 13, deps);
+    assert.equal(result.prewarmed, true);
+    assert.equal(coordinator.getStandbyPhone(), null);
+    await poll();
+    assert.equal(coordinator.getStandbyPhone().deviceId, first.deviceId);
+  } finally {
+    coordinator.clearActiveSession();
+  }
+});
+
+for (const method of ["tryFailoverOnDisconnect", "reconnectSamePhone"]) {
+  test(`late ${method} cannot replace the next movie`, async () => {
+    const { coordinator, deps, start, prepared } = simulation();
+    const { stream } = await start();
+    let finish;
+    let dropped;
+    let signal;
+    const started = new Promise((resolve) => { signal = resolve; });
+    const pending = coordinator[method](stream, 32, {
+      ...deps,
+      prepareTorrent: (phone, request) => new Promise((resolve) => {
+        finish = () => resolve(prepared(phone, request));
+        signal();
+      }),
+      dropTorrent: async (_, hash, opts) => { dropped = { hash, id: opts.sessionId }; }
+    });
+    await started;
+    const next = await start("b".repeat(40));
+    finish();
+    assert.equal((await pending).reason, "superseded");
+    assert.equal(coordinator.getActiveSession().infoHash, next.stream.infoHash);
+    assert.equal(dropped.hash, SAMPLE_HASH);
+    assert.ok(dropped.id && dropped.id !== next.stream.tizenP2p.sessionId);
+  });
+}

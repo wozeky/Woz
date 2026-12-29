@@ -11,6 +11,17 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class StreamHealthEngineTest {
+    @Test
+    fun aDifferentEpisodeDoesNotInheritThroughputHistory() {
+        val engine = StreamHealthEngine()
+        val sample = StreamSampleInput(hash = "season", fileId = 1, nowMs = 1000L, downloadBps = 10000000L)
+        engine.recordAndEvaluate(sample)
+        val next = engine.recordAndEvaluate(sample.copy(fileId = 2, nowMs = 2000L, downloadBps = 0L))
+        assertEquals(0.0, next.ewmaFastDlBps, 0.0)
+        engine.clearHash("season")
+        assertEquals(0.0, engine.recordAndEvaluate(sample.copy(downloadBps = 0L)).ewmaFastDlBps, 0.0)
+    }
+
 
     @Test
     fun dualEwmaAndMpcLowerBoundTrackSpeedDropsImmediately() {
