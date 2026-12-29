@@ -265,7 +265,7 @@ class RelayGatewayServer(
     private val statusProvider: StatusProvider,
     private val diagnosticsProvider: DiagnosticsProvider,
     private val bindAddress: InetAddress? = null,
-    private val appVersion: String = "2.0.2",
+    private val appVersion: String = "2.0.3",
     val healthEngine: StreamHealthEngine = StreamHealthEngine(),
     private val pingTelemetryProvider: () -> JSONObject = { JSONObject() },
     private val metadataWaitTimeoutMs: Long = DEFAULT_METADATA_WAIT_TIMEOUT_MS,

@@ -119,13 +119,13 @@ object RealGatewayE2eHarness {
             },
             diagnosticsProvider = object : DiagnosticsProvider {
                 override fun getDiagnosticsJson(): JSONObject =
-                    diagnostics.buildReportJson(security.deviceId, deviceName, RelayConfig(deviceName = deviceName), "2.0.2")
+                    diagnostics.buildReportJson(security.deviceId, deviceName, RelayConfig(deviceName = deviceName), "2.0.3")
                 override fun log(level: String, tag: String, message: String) {
                     diagnostics.log(level, tag, message)
                 }
             },
             bindAddress = InetAddress.getByName("127.0.0.1"),
-            appVersion = "2.0.2",
+            appVersion = "2.0.3",
             pingTelemetryProvider = {
                 JSONObject()
                     .put("thermalStatus", state.thermalStatus)
