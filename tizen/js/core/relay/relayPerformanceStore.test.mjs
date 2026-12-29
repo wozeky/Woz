@@ -27,3 +27,32 @@ test("RelayPerformanceStore tracks EWMA reliability and caps stored profiles at 
   }
   assert.equal(Object.keys(store.getSnapshot()).length, 16);
 });
+
+test("RelayPerformanceStore preserves profiles across transient getItem and setItem errors (Bug #24)", () => {
+  const map = new Map();
+  let failGet = false;
+  let failSet = false;
+  const storage = {
+    getItem(k) {
+      if (failGet) throw new Error("read fail");
+      return map.has(k) ? map.get(k) : null;
+    },
+    setItem(k, v) {
+      if (failSet) throw new Error("quota fail");
+      map.set(k, String(v));
+    },
+    removeItem: (k) => map.delete(k)
+  };
+  const store = createRelayPerformanceStore({ storage, storageKey: "perfResilientTest" });
+  store.recordPrepareResult("p1", { ok: true, startupMs: 300, latencyMs: 10 });
+  const baselineScore = store.getReliabilityScore("p1");
+  assert.ok(baselineScore > 0);
+
+  failGet = true;
+  assert.equal(store.getReliabilityScore("p1"), baselineScore);
+
+  failGet = false;
+  failSet = true;
+  store.recordStall("p1");
+  assert.ok(store.getReliabilityScore("p1") < baselineScore);
+});

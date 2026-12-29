@@ -178,6 +178,66 @@ class SessionIsolationAndBackpressureTest {
     }
 
     @Test
+    fun sameTvRePrepareSupersedesOldSessionAndAllowsCleanDrop() {
+        val payload = ByteArray(16_384) { (it % 251).toByte() }
+        val (upstream, upPort) = startRangeServer(payload)
+        val dropCalls = AtomicInteger(0)
+        val sec = SecurityManager(InMemorySecretStorage())
+        val backend = object : EngineBackend {
+            override fun isReady() = true
+            override fun addTorrent(link: String, title: String?) = TorrentStat(
+                hash = hash, title = "Movie", stat = 3, statString = "Working",
+                downloadSpeedBps = 1_000_000L, uploadSpeedBps = 0L, connectedSeeders = 5,
+                activePeers = 10, totalPeers = 20, preloadSize = 1000L, preloadedBytes = 1000L,
+                torrentSize = payload.size.toLong(),
+                files = listOf(TorrentFileInfo(1, "movie.mkv", payload.size.toLong()))
+            )
+            override fun getTorrentStat(hash: String) = addTorrent("", null)
+            override fun dropTorrent(hash: String): Boolean {
+                dropCalls.incrementAndGet()
+                return true
+            }
+            override fun getCacheStat(hash: String) = CacheStat(1024L, 4096L)
+            override fun preloadTorrent(hash: String, fileIdx: Int, fileName: String) = true
+            override fun buildStreamUrl(hash: String, fileIdx: Int, fileName: String) = "http://127.0.0.1:$upPort/stream"
+        }
+        val gw = RelayGatewayServer(
+            port = 0,
+            deviceNameProvider = { "Relay" },
+            securityManager = sec,
+            engineBackend = backend,
+            statusProvider = object : StatusProvider { override fun getStatusJson(activeStreams: Int, lanSpeedBps: Long) = JSONObject().put("engineReady", true) },
+            diagnosticsProvider = object : DiagnosticsProvider {
+                override fun getDiagnosticsJson() = JSONObject()
+                override fun log(level: String, tag: String, message: String) {}
+            },
+            bindAddress = InetAddress.getByName("127.0.0.1")
+        )
+        gw.start()
+        try {
+            val base = "http://127.0.0.1:${gw.actualPort}"
+            val pin = sec.generatePin()
+            val tok = JSONObject(req(base, "POST", "/api/v1/pair/request", body = JSONObject().put("tvId", "tv-same").put("tvName", "Living").put("pin", pin).toString()).third).getString("token")
+
+            val prepOld = JSONObject(req(base, "POST", "/api/v1/torrents/prepare", mapOf("X-Nuvio-Token" to tok), JSONObject().put("infoHash", hash).put("sessionId", "s-old").put("preload", false).toString()).third)
+            val prepNew = JSONObject(req(base, "POST", "/api/v1/torrents/prepare", mapOf("X-Nuvio-Token" to tok), JSONObject().put("infoHash", hash).put("sessionId", "s-new").put("preload", false).toString()).third)
+
+            // Old token for same TV+hash must be revoked immediately
+            assertEquals(401, req(base, "GET", prepOld.getString("streamUrl")).first)
+            assertEquals(206, req(base, "GET", prepNew.getString("streamUrl"), mapOf("Range" to "bytes=0-63")).first)
+
+            // Dropping the current session must drop the torrent cleanly (no stale orphan session left)
+            val drop = JSONObject(req(base, "POST", "/api/v1/torrents/drop", mapOf("X-Nuvio-Token" to tok), JSONObject().put("hash", hash).put("sessionId", "s-new").toString()).third)
+            assertTrue(drop.getBoolean("engineDropped"))
+            assertEquals(0, drop.getInt("remainingSessions"))
+            assertEquals(1, dropCalls.get())
+        } finally {
+            gw.stop()
+            upstream.close()
+        }
+    }
+
+    @Test
     fun saturatedControlPoolReturns503WithRetryAfter() {
         val blocker = CountDownLatch(1)
         val entered = CountDownLatch(1)
@@ -494,6 +554,102 @@ class SessionIsolationAndBackpressureTest {
             assertEquals(502, code)
             assertTrue(body.contains("Upstream stream unavailable"))
         } finally {
+            gw.stop()
+        }
+    }
+
+    @Test
+    fun supersededPreloadDisconnectsLateConnectionAndDoesNotRemoveNewerEntry() {
+        val sec = SecurityManager(InMemorySecretStorage())
+        val firstStarted = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val secondStarted = CountDownLatch(1)
+        val releaseSecond = CountDownLatch(1)
+        val firstDisconnected = AtomicBoolean(false)
+        val secondDisconnected = AtomicBoolean(false)
+        val callCount = AtomicInteger(0)
+
+        fun fakeConn(disconnectedFlag: AtomicBoolean): HttpURLConnection =
+            object : HttpURLConnection(URL("http://127.0.0.1/preload")) {
+                override fun connect() {}
+                override fun usingProxy(): Boolean = false
+                override fun disconnect() {
+                    disconnectedFlag.set(true)
+                }
+            }
+
+        val backend = object : EngineBackend {
+            override fun isReady() = true
+            override fun addTorrent(link: String, title: String?) = TorrentStat(
+                hash = hash, title = "Movie", stat = 3, statString = "Working",
+                downloadSpeedBps = 1_000_000L, uploadSpeedBps = 0L, connectedSeeders = 5,
+                activePeers = 10, totalPeers = 20, preloadSize = 1000L, preloadedBytes = 1000L,
+                torrentSize = 10_000L, files = listOf(TorrentFileInfo(1, "movie.mkv", 10_000L))
+            )
+            override fun getTorrentStat(hash: String) = addTorrent("", null)
+            override fun dropTorrent(hash: String) = true
+            override fun getCacheStat(hash: String) = CacheStat(1024L, 4096L, hasPieceMap = true)
+            override fun preloadTorrent(hash: String, fileIdx: Int, fileName: String) = true
+            override fun preloadTorrentWithCancel(hash: String, fileIdx: Int, fileName: String, onConnReady: (HttpURLConnection) -> Unit): Boolean {
+                val n = callCount.incrementAndGet()
+                if (n == 1) {
+                    firstStarted.countDown()
+                    releaseFirst.await(5, TimeUnit.SECONDS)
+                    onConnReady(fakeConn(firstDisconnected))
+                } else {
+                    onConnReady(fakeConn(secondDisconnected))
+                    secondStarted.countDown()
+                    releaseSecond.await(5, TimeUnit.SECONDS)
+                }
+                return true
+            }
+            override fun buildStreamUrl(hash: String, fileIdx: Int, fileName: String) = "http://127.0.0.1/stream"
+        }
+
+        val gw = RelayGatewayServer(
+            port = 0,
+            deviceNameProvider = { "PreloadPhone" },
+            securityManager = sec,
+            engineBackend = backend,
+            statusProvider = object : StatusProvider { override fun getStatusJson(activeStreams: Int, lanSpeedBps: Long) = JSONObject().put("engineReady", true) },
+            diagnosticsProvider = object : DiagnosticsProvider {
+                override fun getDiagnosticsJson() = JSONObject()
+                override fun log(level: String, tag: String, message: String) {}
+            },
+            bindAddress = InetAddress.getByName("127.0.0.1")
+        )
+        gw.start()
+        try {
+            val base = "http://127.0.0.1:${gw.actualPort}"
+            val pin = sec.generatePin()
+            val tok = JSONObject(req(base, "POST", "/api/v1/pair/request", body = JSONObject().put("tvId", "tv-pre").put("tvName", "TV").put("pin", pin).toString()).third).getString("token")
+
+            assertEquals(200, req(base, "POST", "/api/v1/torrents/prepare", mapOf("X-Nuvio-Token" to tok), JSONObject().put("infoHash", hash).put("preload", true).toString()).first)
+            assertTrue(firstStarted.await(3, TimeUnit.SECONDS))
+
+            // Second prepare supersedes first while first is still before onConnReady
+            assertEquals(200, req(base, "POST", "/api/v1/torrents/prepare", mapOf("X-Nuvio-Token" to tok), JSONObject().put("infoHash", hash).put("preload", true).toString()).first)
+            assertTrue(secondStarted.await(3, TimeUnit.SECONDS))
+
+            // Now let first finish: it must disconnect its late connection AND keep second entry tracked
+            releaseFirst.countDown()
+            val deadline = System.currentTimeMillis() + 3_000L
+            while (!firstDisconnected.get() && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20L)
+            }
+            assertTrue("Superseded preload must disconnect late connection", firstDisconnected.get())
+            assertEquals("First worker must not remove second preload handle", 1, gw.activePreloadCount())
+
+            releaseSecond.countDown()
+            val deadline2 = System.currentTimeMillis() + 3_000L
+            while (gw.activePreloadCount() > 0 && System.currentTimeMillis() < deadline2) {
+                Thread.sleep(20L)
+            }
+            assertEquals(0, gw.activePreloadCount())
+            assertFalse(secondDisconnected.get())
+        } finally {
+            releaseFirst.countDown()
+            releaseSecond.countDown()
             gw.stop()
         }
     }

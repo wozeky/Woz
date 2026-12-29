@@ -459,3 +459,278 @@ test("checkActivePhoneHealth and reconnectSamePhone refresh stream token on heal
   assert.ok(reconnected.stream.url.includes("/tok-fresh/"));
   assert.equal(reconnected.stream.behaviorHints.filename, "Interstellar.2160p.HDR10.mkv");
 });
+
+test("checkActivePhoneHealth returns false when ping reports engineReady=false (Bug #4)", async () => {
+  const coordinator = createRelayPlaybackCoordinator();
+  const store = makeStore();
+  const healthy = await coordinator.checkActivePhoneHealth(
+    { tizenP2p: { baseUrlKind: "nuvio-relay", relayDeviceId: "p1", infoHash: SAMPLE_HASH, fileIdx: 0 } },
+    {
+      store,
+      pingPhone: async () => ({ deviceId: "p1", engineReady: false }),
+      getStatus: async () => ({ engineReady: true })
+    }
+  );
+  assert.equal(healthy, false);
+});
+
+test("resolveTorrentStream retries once on 503 METADATA_TIMEOUT and preserves null/empty fileIdx (Bugs #6, #8)", async () => {
+  const coordinator = createRelayPlaybackCoordinator();
+  const store = makeStore();
+  let calls = 0;
+  const seenFileIdx = [];
+  const res = await coordinator.resolveTorrentStream(
+    { infoHash: SAMPLE_HASH, fileIdx: "", raw: { fileIdx: null } },
+    { season: 2, episode: 5 },
+    {
+      store,
+      sleep: async () => {},
+      findReadyPairedPhone: async () => ({ selected: store.get().pairedPhones[0] }),
+      prepareTorrent: async (phone, req) => {
+        calls += 1;
+        seenFileIdx.push(req.fileIdx);
+        assert.equal(req.season, 2);
+        assert.equal(req.episode, 5);
+        if (calls === 1) {
+          const err = new Error("metadata timeout");
+          err.status = 503;
+          err.serverCode = "METADATA_TIMEOUT";
+          err.retryAfterSec = 1;
+          throw err;
+        }
+        return {
+          streamUrl: `http://${phone.lastIp}:8765/stream/tok-meta/${SAMPLE_HASH}/3/ep5.mkv`,
+          fileIdx: 2
+        };
+      }
+    }
+  );
+  assert.equal(res.action, "resolved");
+  assert.equal(calls, 2);
+  assert.deepEqual(seenFileIdx, [-1, -1]);
+  assert.equal(res.stream.fileIdx, 2);
+});
+
+test("in-flight prewarm is deduplicated, gated by autoFailoverEnabled, drops if movie changes, and ignores critical standby (Bugs #5, #14, #15, #21)", async () => {
+  const otherHash = "fedcba9876543210fedcba9876543210fedcba98";
+  const coordinator = createRelayPlaybackCoordinator();
+  const store = makeStore();
+  store.set({ autoFailoverEnabled: false });
+
+  let standbyPings = 0;
+  let prewarmCalls = 0;
+  const p1 = store.get().pairedPhones[0];
+  await coordinator.resolveTorrentStream(
+    { infoHash: SAMPLE_HASH, fileIdx: 0, behaviorHints: { filename: "Ep1.mkv" } },
+    { season: 1, episode: 1 },
+    { store, findReadyPairedPhone: async () => ({ selected: p1 }) , prepareTorrent: async (phone) => ({ streamUrl: `http://${phone.lastIp}:8765/stream/t1/${SAMPLE_HASH}/1/Ep1.mkv`, fileIdx: 0 }) }
+  );
+
+  // Bug #14: autoFailoverEnabled=false skips standby ping & prewarm
+  await coordinator.getActiveTorrentStat({
+    store,
+    getTorrentStatImpl: async () => ({ thermalStatus: "CRITICAL", activePeers: 0, predictedStallSec: 2 }),
+    pingImpl: async () => { standbyPings += 1; return { deviceId: "p2", engineReady: true }; },
+    prepareImpl: async () => { prewarmCalls += 1; return { streamUrl: "http://192.168.1.20:8765/stream/w/h/1/a.mkv" }; }
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(standbyPings, 0);
+  assert.equal(prewarmCalls, 0);
+
+  // Bug #21 + #15 + #5: enable failover, trigger overlapping polls with CRITICAL thermal in stat
+  store.set({ autoFailoverEnabled: true });
+  let releasePrewarm = null;
+  let prewarmDropCalled = false;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("/api/v1/torrents/drop")) {
+      prewarmDropCalled = true;
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  try {
+    const prepareImpl = () => {
+      prewarmCalls += 1;
+      return new Promise((resolve) => {
+        releasePrewarm = () => resolve({ streamUrl: `http://192.168.1.20:8765/stream/warm/${SAMPLE_HASH}/1/Ep1.mkv`, fileIdx: 0 });
+      });
+    };
+    const pingImpl = async (ip) => {
+      if (ip === "192.168.1.20") return { deviceId: "p2", engineReady: true, thermalStatus: "OK", latencyMs: 5 };
+      return { deviceId: "p1", engineReady: true, thermalStatus: "OK", latencyMs: 5 };
+    };
+    const statImpl = async () => ({ thermalStatus: "CRITICAL", activePeers: 5, predictedStallSec: 20 });
+
+    await Promise.all([
+      coordinator.getActiveTorrentStat({ store, getTorrentStatImpl: statImpl, pingImpl, prepareImpl }),
+      coordinator.getActiveTorrentStat({ store, getTorrentStatImpl: statImpl, pingImpl, prepareImpl })
+    ]);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(prewarmCalls, 1, "Overlapping polls must trigger only one concurrent prewarm");
+
+    // Switch movie BEFORE in-flight prewarm resolves -> stale prewarm must be dropped and not reused
+    await coordinator.resolveTorrentStream(
+      { infoHash: otherHash, fileIdx: 0, behaviorHints: { filename: "Other.mkv" } },
+      {},
+      {
+        store,
+        findReadyPairedPhone: async () => ({ selected: p1 }),
+        pingPhone: async () => ({ deviceId: "p1", engineReady: true }),
+        getStatus: async () => ({ engineReady: true }),
+        prepareTorrent: async (phone) => ({ streamUrl: `http://${phone.lastIp}:8765/stream/t2/${otherHash}/1/Other.mkv`, fileIdx: 0 })
+      }
+    );
+    releasePrewarm();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(prewarmDropCalled, true, "Stale in-flight prewarm must be dropped after movie switch");
+    assert.equal(coordinator.getLastTorrentStat(), null, "Switching movies must clear lastTorrentStat");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("switching movies discards late getActiveTorrentStat and dropOnPageExit omits mismatched sessionId (Bugs #13, #18)", async () => {
+  const otherHash = "fedcba9876543210fedcba9876543210fedcba98";
+  const coordinator = createRelayPlaybackCoordinator();
+  const store = makeStore();
+  const p1 = store.get().pairedPhones[0];
+  await coordinator.resolveTorrentStream(
+    { infoHash: SAMPLE_HASH, fileIdx: 0 },
+    {},
+    {
+      store,
+      findReadyPairedPhone: async () => ({ selected: p1 }),
+      prepareTorrent: async (phone) => ({ streamUrl: `http://${phone.lastIp}:8765/stream/t1/${SAMPLE_HASH}/1/a.mkv`, fileIdx: 0 })
+    }
+  );
+  coordinator.recordPlaybackRisks([{ category: "SWARM", severity: "warning", title: "Low", detail: "d" }]);
+
+  let resolveLateStat = null;
+  const statPromise = coordinator.getActiveTorrentStat({
+    store,
+    getTorrentStatImpl: () => new Promise((resolve) => { resolveLateStat = resolve; })
+  });
+
+  // Switch to another movie while old stat request is still pending
+  await coordinator.resolveTorrentStream(
+    { infoHash: otherHash, fileIdx: 0 },
+    {},
+    {
+      store,
+      findReadyPairedPhone: async () => ({ selected: p1 }),
+      pingPhone: async () => ({ deviceId: "p1", engineReady: true }),
+      getStatus: async () => ({ engineReady: true }),
+      prepareTorrent: async (phone) => ({ streamUrl: `http://${phone.lastIp}:8765/stream/t2/${otherHash}/1/b.mkv`, fileIdx: 0 })
+    }
+  );
+  assert.deepEqual(coordinator.getLastPlaybackRisks(), []);
+  resolveLateStat({ downloadBps: 999999 });
+  assert.equal(await statPromise, null);
+  assert.equal(coordinator.getLastTorrentStat(), null);
+
+  // Bug #18: dropOnPageExit for a DIFFERENT hash must not send activeSession.sessionId
+  let sentBody = null;
+  coordinator.dropOnPageExit(SAMPLE_HASH, {
+    store,
+    fetchImpl: async (_url, opts) => {
+      sentBody = JSON.parse(opts.body);
+      return { ok: true, status: 200 };
+    }
+  });
+  assert.equal(sentBody.hash, SAMPLE_HASH);
+  assert.equal("sessionId" in sentBody, false);
+});
+
+test("tryFailoverOnDisconnect cascades past failing backup B to ready backup C and preserves episode metadata (Bugs #6, #17)", async () => {
+  const coordinator = createRelayPlaybackCoordinator();
+  const store = makeStore();
+  store.set({
+    pairedPhones: [
+      { deviceId: "p1", name: "Phone 1", lastIp: "192.168.1.10", port: 8765, token: "t1", priority: 0 },
+      { deviceId: "p2", name: "Phone 2", lastIp: "192.168.1.20", port: 8765, token: "t2", priority: 1 },
+      { deviceId: "p3", name: "Phone 3", lastIp: "192.168.1.30", port: 8765, token: "t3", priority: 2 }
+    ]
+  });
+  const tried = [];
+  const res = await coordinator.tryFailoverOnDisconnect(
+    {
+      infoHash: SAMPLE_HASH,
+      tizenP2p: {
+        baseUrlKind: "nuvio-relay",
+        relayDeviceId: "p1",
+        relayDeviceName: "Phone 1",
+        infoHash: SAMPLE_HASH,
+        fileIdx: 2,
+        season: 2,
+        episode: 5,
+        hintFilename: "Season 2/05.mkv"
+      }
+    },
+    300,
+    {
+      store,
+      skipHealthCheck: true,
+      findReadyPairedPhone: async () => ({
+        selected: store.get().pairedPhones[1],
+        online: [store.get().pairedPhones[1], store.get().pairedPhones[2]]
+      }),
+      prepareTorrent: async (phone, req) => {
+        tried.push(phone.deviceId);
+        assert.equal(req.season, 2);
+        assert.equal(req.episode, 5);
+        assert.equal(req.hintFilename, "Season 2/05.mkv");
+        if (phone.deviceId === "p2") {
+          throw new Error("backup B failed");
+        }
+        return {
+          streamUrl: `http://${phone.lastIp}:8765/stream/t3/${SAMPLE_HASH}/3/05.mkv`,
+          fileIdx: 2
+        };
+      }
+    }
+  );
+  assert.equal(res.status, "failover");
+  assert.equal(res.stream.tizenP2p.relayDeviceId, "p3");
+  assert.deepEqual(tried, ["p2", "p3"]);
+});
+
+test("getActiveTorrentStat edge-triggers thermal/HOL events and recordPlaybackStall debounces real stalls (Bug #25)", async () => {
+  const coordinator = createRelayPlaybackCoordinator();
+  const store = makeStore();
+  const p1 = store.get().pairedPhones[0];
+  let thermalCalls = 0;
+  let stallCalls = 0;
+  const perfStore = {
+    recordPrepareResult: () => {},
+    recordDownloadSample: () => {},
+    recordThermalEvent: () => { thermalCalls += 1; },
+    recordStall: () => { stallCalls += 1; }
+  };
+
+  await coordinator.resolveTorrentStream(
+    { infoHash: SAMPLE_HASH, fileIdx: 0 },
+    {},
+    {
+      store,
+      perfStore,
+      findReadyPairedPhone: async () => ({ selected: p1 }),
+      prepareTorrent: async (phone) => ({ streamUrl: `http://${phone.lastIp}:8765/stream/t1/${SAMPLE_HASH}/1/a.mkv`, fileIdx: 0 })
+    }
+  );
+
+  // Two consecutive thermal+HOL polls count once each
+  const hotHolStat = async () => ({
+    thermalStatus: "CRITICAL",
+    headOfLineBlocked: true,
+    diagnosis: { cause: "PHONE_THERMAL_THROTTLE", severity: "critical" }
+  });
+  await coordinator.getActiveTorrentStat({ store, perfStore, getTorrentStatImpl: hotHolStat });
+  await coordinator.getActiveTorrentStat({ store, perfStore, getTorrentStatImpl: hotHolStat });
+  assert.equal(thermalCalls, 1);
+  assert.equal(stallCalls, 1);
+
+  // Manual playback stall records once and debounces duplicates within 15s
+  assert.equal(coordinator.recordPlaybackStall("p1", { perfStore }), true);
+  assert.equal(coordinator.recordPlaybackStall("p1", { perfStore }), false);
+  assert.equal(stallCalls, 2);
+});

@@ -68,5 +68,59 @@ class TorrServerClientSelectionTest {
         assertEquals(2, stat.contiguousAheadPieces)
         assertEquals(2L * pieceLen + 524_288L, stat.contiguousAheadBytes)
         assertEquals(50.0, stat.frontierPieceCompletePct, 0.5)
+        assertEquals(true, stat.hasPieceMap)
+    }
+
+    @Test
+    fun matchesBareEpisodeNumbersInsideSeasonFoldersWithoutFalsePositives() {
+        val seasonFiles = listOf(
+            TorrentFileInfo(1, "Season 2/04.mkv", 900_000_000L),
+            TorrentFileInfo(2, "Season 2/05.1080p.DDP5.1.mkv", 920_000_000L),
+            TorrentFileInfo(3, "Show/Season 02/Ep 06 - Finale.mkv", 950_000_000L),
+            TorrentFileInfo(4, "Show/S02/E07.1080p.x264.mkv", 930_000_000L),
+            TorrentFileInfo(5, "Show/Season 20/05.mkv", 1_100_000_000L),
+            TorrentFileInfo(6, "Show/Season 2/Bonus.5.1.1080p.x265.mkv", 1_200_000_000L)
+        )
+
+        assertEquals(2, TorrServerClient.pickBestVideoFile(seasonFiles, season = 2, episode = 5)?.id)
+        assertEquals(3, TorrServerClient.pickBestVideoFile(seasonFiles, season = 2, episode = 6)?.id)
+        assertEquals(4, TorrServerClient.pickBestVideoFile(seasonFiles, season = 2, episode = 7)?.id)
+        // Must pick Season 2/01.mkv (800 MB) and NOT Season 2/Clip.2160p.5.1.x264.mkv (1.2 GB) or Season 20/01.mkv
+        val exactEp1 = TorrServerClient.pickBestVideoFile(
+            listOf(
+                TorrentFileInfo(1, "Show/Season 20/01.mkv", 900_000_000L),
+                TorrentFileInfo(2, "Show/Season 2/Clip.2160p.5.1.x264.mkv", 1_200_000_000L),
+                TorrentFileInfo(3, "Show/Season 2/01.mkv", 800_000_000L)
+            ),
+            season = 2,
+            episode = 1
+        )
+        assertEquals(3, exactEp1?.id)
+    }
+
+    @Test
+    fun parseCacheStatKeepsContiguousZeroWhenPieceMapExists() {
+        val pieceLen = 1_048_576L
+        val pieces = JSONObject().apply {
+            // Piece 5 (ahead/gap) filled, but active reader piece 2 is missing!
+            put("5", JSONObject().put("Id", 5).put("Length", pieceLen).put("Size", pieceLen).put("Completed", true))
+        }
+        val readers = JSONArray().put(
+            JSONObject().put("Start", 2).put("End", 20).put("Reader", 2)
+        )
+        val raw = JSONObject().apply {
+            put("Filled", 10L * pieceLen)
+            put("Capacity", 192L * 1024L * 1024L)
+            put("PiecesLength", pieceLen)
+            put("PiecesCount", 100)
+            put("Pieces", pieces)
+            put("Readers", readers)
+        }
+        val stat = TorrServerClient.parseCacheStat(raw)
+        assertNotNull(stat)
+        assertEquals(true, stat.hasPieceMap)
+        assertEquals(2, stat.activeReaderPiece)
+        assertEquals(0, stat.contiguousAheadPieces)
+        assertEquals(0L, stat.contiguousAheadBytes)
     }
 }

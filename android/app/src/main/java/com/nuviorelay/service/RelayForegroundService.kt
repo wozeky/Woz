@@ -37,6 +37,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -57,6 +58,7 @@ class RelayForegroundService : Service() {
     private var startJob: Job? = null
     private var monitorJob: Job? = null
     private var networkGuardJob: Job? = null
+    private var thermalRestoreJob: Job? = null
     private var startedAtMs: Long = 0L
     private var thermalListener: Any? = null
     private val cleanedUp = AtomicBoolean(false)
@@ -74,6 +76,12 @@ class RelayForegroundService : Service() {
     private var lastNotifText: String? = null
 
     @Volatile
+    private var lastNotifPostedMs: Long = 0L
+
+    @Volatile
+    private var lastNotifHadActiveStreams: Boolean = false
+
+    @Volatile
     private var lastAnnouncedIp: String? = null
 
     @Volatile
@@ -85,7 +93,11 @@ class RelayForegroundService : Service() {
     @Volatile
     private var lastDeepIdleMs: Long = 0L
 
+    @Volatile
+    private var lastWakeLockAcquiredMs: Long = 0L
+
     private val wifiLockGuard = Any()
+    private val wakeLockGuard = Any()
 
     private val app: RelayApp
         get() = application as RelayApp
@@ -203,12 +215,16 @@ class RelayForegroundService : Service() {
 
         lastNotifTitle = null
         lastNotifText = null
+        lastNotifPostedMs = 0L
+        lastNotifHadActiveStreams = false
         lastAnnouncedIp = net.lanIpv4
         lastDeepIdleMs = 0L
         app.setServiceState(RelayServiceState.STARTING)
         updateTileState()
         acquireLocks()
         registerThermalListener()
+        // Start mobile data & IP change guard immediately so protection is active during TorrServer boot (0-40s).
+        startNetworkGuardLoop()
 
         startJob?.cancel()
         startJob = serviceScope.launch {
@@ -218,6 +234,9 @@ class RelayForegroundService : Service() {
                 return@launch
             }
             startedAtMs = System.currentTimeMillis()
+            // Populate real RAM/thermal metrics before TorrServer applies initial AUTO profile settings.
+            val initialStats = app.diagnostics.refreshDeviceStats(force = true)
+            lastThermalStatus = initialStats.thermalStatus
             val engineOk = app.processManager.start()
             if (!isActive || cleanedUp.get()) {
                 return@launch
@@ -266,13 +285,15 @@ class RelayForegroundService : Service() {
                     appVersion = BuildConfig.VERSION_NAME,
                     pingTelemetryProvider = {
                         val m = app.diagnostics.metrics.value
+                        val liveThermal = lastThermalStatus.ifBlank { m.thermalStatus }
                         JSONObject()
-                            .put("thermalStatus", m.thermalStatus)
+                            .put("thermalStatus", liveThermal)
                             .put("batteryPct", m.batteryPct)
                             .put("charging", m.isCharging)
                     },
                     onStreamActivity = {
                         lastDeepIdleMs = 0L
+                        ensureWakeLockAcquired()
                         ensureWifiLockAcquired()
                     }
                 )
@@ -313,7 +334,6 @@ class RelayForegroundService : Service() {
                     )
                 }
                 updateTileState()
-                startNetworkGuardLoop()
                 startMonitorLoop()
             } catch (e: Exception) {
                 val msg = "Gateway startup failed: ${e.message}"
@@ -328,39 +348,40 @@ class RelayForegroundService : Service() {
 
     /**
      * Decoupled from TorrServer stats polling so a stalled torrent engine can never delay
-     * mobile data protection or IP-change re-announcements.
+     * mobile data protection or IP-change re-announcements. Also reacts immediately when
+     * blockOnMobileData is toggled on in settings.
      */
     private fun startNetworkGuardLoop() {
         networkGuardJob?.cancel()
         networkGuardJob = serviceScope.launch {
             var cellularStopJob: Job? = null
-            app.networkGuard.state.collect { net ->
-                if (!isActive || cleanedUp.get()) return@collect
-                val cfg = app.configStore.current()
+            combine(app.networkGuard.state, app.configStore.config) { net, cfg -> net to cfg }
+                .collect { (net, cfg) ->
+                    if (!isActive || cleanedUp.get()) return@collect
 
-                if (net.lanIpv4 != null && net.lanIpv4 != lastAnnouncedIp) {
-                    lastAnnouncedIp = net.lanIpv4
-                    app.diagnostics.info(TAG, "LAN IP changed to ${net.lanIpv4}/${net.lanPrefixLength}; re-announcing")
-                    discoveryBroadcaster?.announceOnce()
-                }
+                    if (net.lanIpv4 != null && net.lanIpv4 != lastAnnouncedIp) {
+                        lastAnnouncedIp = net.lanIpv4
+                        app.diagnostics.info(TAG, "LAN IP changed to ${net.lanIpv4}/${net.lanPrefixLength}; re-announcing")
+                        discoveryBroadcaster?.announceOnce()
+                    }
 
-                if (shouldBlockForMobileData(cfg, net)) {
-                    if (cellularStopJob == null) {
-                        cellularStopJob = serviceScope.launch {
-                            delay(CELLULAR_DEBOUNCE_MS)
-                            val latestNet = app.networkGuard.refresh()
-                            val latestCfg = app.configStore.current()
-                            if (shouldBlockForMobileData(latestCfg, latestNet)) {
-                                app.diagnostics.warn(TAG, "Mobile data default route persisted for 4s; stopping relay")
-                                stopRelayAndSelf()
+                    if (shouldBlockForMobileData(cfg, net)) {
+                        if (cellularStopJob == null) {
+                            cellularStopJob = serviceScope.launch {
+                                delay(CELLULAR_DEBOUNCE_MS)
+                                val latestNet = app.networkGuard.refresh()
+                                val latestCfg = app.configStore.current()
+                                if (shouldBlockForMobileData(latestCfg, latestNet)) {
+                                    app.diagnostics.warn(TAG, "Mobile data default route persisted for 4s; stopping relay")
+                                    stopRelayAndSelf()
+                                }
                             }
                         }
+                    } else {
+                        cellularStopJob?.cancel()
+                        cellularStopJob = null
                     }
-                } else {
-                    cellularStopJob?.cancel()
-                    cellularStopJob = null
                 }
-            }
         }
     }
 
@@ -390,13 +411,13 @@ class RelayForegroundService : Service() {
                     var rootCause = "HEALTHY"
                     var rootCauseConf = 90
                     var rootCauseDetail = ""
-
-                    val rtSnap = gw?.rangeTelemetry?.snapshot()
+                    var primaryRtSnap: com.nuviorelay.server.RangeTelemetryTracker.Snapshot? = null
 
                     if (app.processManager.ready.value) {
                         val monClient = app.processManager.monitorClient
                         val torrents = monClient.listTorrents()
-                        var primaryEvaluated = false
+                        val primaryTarget = gw?.getPrimaryActiveStreamTarget()
+                        val cacheByHash = HashMap<String, com.nuviorelay.engine.CacheStat>()
                         for (t in torrents) {
                             dlBps += t.downloadSpeedBps
                             ulBps += t.uploadSpeedBps
@@ -406,59 +427,90 @@ class RelayForegroundService : Service() {
                             if (activeStreams > 0 || torrents.isNotEmpty()) {
                                 val c = monClient.getCacheStat(t.hash)
                                 if (c != null) {
+                                    cacheByHash[t.hash.lowercase(Locale.US)] = c
                                     cacheUsed += c.filledBytes
                                     if (c.capacityBytes > 0L) cacheCap = maxOf(cacheCap, c.capacityBytes)
-                                    contiguousAhead = maxOf(contiguousAhead, c.contiguousAheadBytes)
-                                }
-                                if (!primaryEvaluated && gw != null) {
-                                    primaryEvaluated = true
-                                    val snap = gw.healthEngine.recordAndEvaluate(
-                                        StreamSampleInput(
-                                            hash = t.hash,
-                                            nowMs = System.currentTimeMillis(),
-                                            downloadBps = t.downloadSpeedBps,
-                                            lanThroughputBps = lanSpeedBps,
-                                            fileSizeBytes = t.torrentSize,
-                                            ebmlDurationSec = t.durationSeconds,
-                                            fileName = t.title,
-                                            torrServerBitRateStr = t.bitRate,
-                                            connectedSeeders = t.connectedSeeders,
-                                            activePeers = t.activePeers,
-                                            totalPeers = t.totalPeers,
-                                            cacheFilledBytes = c?.filledBytes ?: 0L,
-                                            cacheCapacityBytes = c?.capacityBytes ?: cacheCap,
-                                            activeReaderPiece = c?.activeReaderPiece ?: -1,
-                                            contiguousAheadBytes = c?.contiguousAheadBytes ?: 0L,
-                                            contiguousAheadPieces = c?.contiguousAheadPieces ?: 0,
-                                            frontierPieceCompletePct = c?.frontierPieceCompletePct ?: 0.0,
-                                            chunksReadUseful = t.chunksReadUseful,
-                                            chunksReadWasted = t.chunksReadWasted,
-                                            thermalStatus = lastThermalStatus,
-                                            engineReady = app.processManager.ready.value,
-                                            upstreamWaitAvgMs = rtSnap?.upstreamWaitAvgMs ?: 0.0,
-                                            downstreamWaitAvgMs = rtSnap?.downstreamWaitAvgMs ?: 0.0,
-                                            activeStreams = activeStreams
-                                        )
-                                    )
-                                    lastEstimatedBitrateMbps = snap.estimatedBitrateMbps
-                                    runwaySec = snap.contiguousRunwaySec
-                                    predictedStallSec = snap.predictedStallSec
-                                    rootCause = snap.diagnosis.cause.wireName()
-                                    rootCauseConf = snap.diagnosis.confidencePct
-                                    rootCauseDetail = snap.diagnosis.detail
                                 }
                             }
                         }
 
-                        // Flush any deferred BTSets update once completely idle
+                        // Bug #12 fix: evaluate the actively streamed torrent (not blindly torrents[0]).
+                        val primaryTorrent = if (torrents.isNotEmpty()) {
+                            primaryTarget?.first?.let { targetHash ->
+                                torrents.firstOrNull { it.hash.equals(targetHash, ignoreCase = true) }
+                            }
+                                ?: torrents.firstOrNull { (cacheByHash[it.hash.lowercase(Locale.US)]?.readers?.isNotEmpty()) == true }
+                                ?: torrents.maxByOrNull { it.downloadSpeedBps }
+                                ?: torrents.first()
+                        } else {
+                            null
+                        }
+
+                        if (primaryTorrent != null && gw != null) {
+                            val normHash = primaryTorrent.hash.lowercase(Locale.US)
+                            val c = cacheByHash[normHash]
+                            contiguousAhead = c?.contiguousAheadBytes ?: 0L
+                            // Bug #10 fix: estimate bitrate from active file instead of entire torrent size.
+                            val activeFileId = if (primaryTarget != null && primaryTarget.first.equals(normHash, ignoreCase = true)) {
+                                primaryTarget.second
+                            } else {
+                                com.nuviorelay.engine.TorrServerClient.pickBestVideoFile(primaryTorrent.files)?.id
+                            }
+                            val activeFile = activeFileId?.let { id -> primaryTorrent.files.firstOrNull { it.id == id } }
+                                ?: com.nuviorelay.engine.TorrServerClient.pickBestVideoFile(primaryTorrent.files)
+                            val cachedProbe = activeFileId?.let { gw.getCachedProbe(normHash, it) }
+                            val rtForPrimary = gw.rangeTelemetry.snapshot(normHash)
+                            primaryRtSnap = rtForPrimary
+                            val snap = gw.healthEngine.recordAndEvaluate(
+                                StreamSampleInput(
+                                    hash = normHash,
+                                    nowMs = System.currentTimeMillis(),
+                                    downloadBps = primaryTorrent.downloadSpeedBps,
+                                    lanThroughputBps = lanSpeedBps,
+                                    fileSizeBytes = activeFile?.length ?: primaryTorrent.torrentSize,
+                                    ebmlDurationSec = cachedProbe?.durationSeconds ?: primaryTorrent.durationSeconds,
+                                    fileName = activeFile?.path ?: primaryTorrent.title,
+                                    torrServerBitRateStr = primaryTorrent.bitRate,
+                                    connectedSeeders = primaryTorrent.connectedSeeders,
+                                    activePeers = primaryTorrent.activePeers,
+                                    totalPeers = primaryTorrent.totalPeers,
+                                    cacheFilledBytes = c?.filledBytes ?: 0L,
+                                    cacheCapacityBytes = c?.capacityBytes ?: cacheCap,
+                                    activeReaderPiece = c?.activeReaderPiece ?: -1,
+                                    contiguousAheadBytes = c?.contiguousAheadBytes ?: 0L,
+                                    contiguousAheadPieces = c?.contiguousAheadPieces ?: 0,
+                                    frontierPieceCompletePct = c?.frontierPieceCompletePct ?: 0.0,
+                                    chunksReadUseful = primaryTorrent.chunksReadUseful,
+                                    chunksReadWasted = primaryTorrent.chunksReadWasted,
+                                    thermalStatus = lastThermalStatus,
+                                    engineReady = app.processManager.ready.value,
+                                    hasRiskyOnlyAudio = cachedProbe?.hasRiskyOnlyAudio ?: false,
+                                    upstreamWaitAvgMs = rtForPrimary.upstreamWaitAvgMs,
+                                    downstreamWaitAvgMs = rtForPrimary.downstreamWaitAvgMs,
+                                    activeStreams = activeStreams,
+                                    hasContiguousMeasurement = c?.hasPieceMap ?: false
+                                )
+                            )
+                            lastEstimatedBitrateMbps = snap.estimatedBitrateMbps
+                            runwaySec = snap.contiguousRunwaySec
+                            predictedStallSec = snap.predictedStallSec
+                            rootCause = snap.diagnosis.cause.wireName()
+                            rootCauseConf = snap.diagnosis.confidencePct
+                            rootCauseDetail = snap.diagnosis.detail
+                        }
+
+                        // Flush any deferred BTSets update once completely idle using FRESH effective settings (Bug #27 fix).
                         if (activeStreams == 0 && torrents.isEmpty() && app.processManager.hasPendingConfig()) {
-                            app.processManager.flushPendingConfigIfIdle(activeStreams = 0)
+                            app.processManager.flushPendingConfigIfIdle(
+                                activeStreams = 0,
+                                settingsOverride = resolveEffectiveSettings(cfg)
+                            )
                         }
                     }
 
                     val fillPct = if (cacheCap > 0L) (cacheUsed.toDouble() / cacheCap.toDouble() * 100.0).coerceIn(0.0, 100.0) else 0.0
 
-                    // WifiLock deep-idle release after 3 minutes with no streams
+                    // WifiLock deep-idle release after 3 minutes with no streams; WakeLock renewal during active playback
                     if (activeStreams == 0) {
                         val idleForMs = gw?.let { System.currentTimeMillis() - it.getLastActivityMs() } ?: 0L
                         if (idleForMs >= WIFI_LOCK_IDLE_RELEASE_MS) {
@@ -467,6 +519,7 @@ class RelayForegroundService : Service() {
                         }
                     } else {
                         lastDeepIdleMs = 0L
+                        ensureWakeLockAcquired()
                         ensureWifiLockAcquired()
                     }
 
@@ -484,7 +537,12 @@ class RelayForegroundService : Service() {
                     }
 
                     app.diagnostics.updateMetrics {
-                        lastThermalStatus = it.thermalStatus
+                        val effectiveThermal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            lastThermalStatus.ifBlank { it.thermalStatus }
+                        } else {
+                            it.thermalStatus
+                        }
+                        lastThermalStatus = effectiveThermal
                         it.copy(
                             serviceRunning = true,
                             engineReady = app.processManager.ready.value,
@@ -500,14 +558,15 @@ class RelayForegroundService : Service() {
                             contiguousAheadBytes = contiguousAhead,
                             runwaySec = runwaySec,
                             predictedStallSec = predictedStallSec,
-                            upstreamWaitAvgMs = rtSnap?.upstreamWaitAvgMs ?: 0.0,
-                            downstreamWaitAvgMs = rtSnap?.downstreamWaitAvgMs ?: 0.0,
+                            upstreamWaitAvgMs = primaryRtSnap?.upstreamWaitAvgMs ?: 0.0,
+                            downstreamWaitAvgMs = primaryRtSnap?.downstreamWaitAvgMs ?: 0.0,
                             rootCause = rootCause,
                             rootCauseConfidence = rootCauseConf,
                             rootCauseDetail = rootCauseDetail,
                             activeStreams = activeStreams,
                             lanSpeedBps = lanSpeedBps,
-                            idleRemainingSec = idleRemainingSec
+                            idleRemainingSec = idleRemainingSec,
+                            thermalStatus = effectiveThermal
                         )
                     }
 
@@ -515,9 +574,16 @@ class RelayForegroundService : Service() {
                     val title = localized.getString(R.string.notif_title_running)
                     val ipText = net.lanIpv4?.let { "$it:${cfg.gatewayPort}" } ?: ":${cfg.gatewayPort}"
                     val statusLine = "$ipText · ↓ ${formatSpeed(dlBps)} · S:$seeds P:$activePeers"
-                    if (title != lastNotifTitle || statusLine != lastNotifText) {
+                    val nowMs = System.currentTimeMillis()
+                    val hasStreams = activeStreams > 0
+                    val stateFlipped = hasStreams != lastNotifHadActiveStreams
+                    val contentChanged = title != lastNotifTitle || statusLine != lastNotifText
+                    // Throttle notification updates during active streaming to save CPU/battery.
+                    if (contentChanged && (stateFlipped || lastNotifPostedMs == 0L || nowMs - lastNotifPostedMs >= NOTIF_UPDATE_MIN_INTERVAL_MS)) {
                         lastNotifTitle = title
                         lastNotifText = statusLine
+                        lastNotifPostedMs = nowMs
+                        lastNotifHadActiveStreams = hasStreams
                         try {
                             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                             nm.notify(NOTIFICATION_ID, buildNotification(title, statusLine))
@@ -547,6 +613,17 @@ class RelayForegroundService : Service() {
         }
     }
 
+    private fun thermalSeverityRank(label: String): Int = when (label.uppercase(Locale.US)) {
+        "OK" -> 0
+        "LIGHT" -> 1
+        "MODERATE" -> 2
+        "SEVERE" -> 3
+        "CRITICAL" -> 4
+        "EMERGENCY" -> 5
+        "SHUTDOWN" -> 6
+        else -> 0
+    }
+
     private fun registerThermalListener() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
         try {
@@ -566,14 +643,33 @@ class RelayForegroundService : Service() {
                 lastThermalStatus = label
                 if (prev != label) {
                     app.diagnostics.info(TAG, "Thermal status changed: $prev -> $label")
+                    app.diagnostics.updateMetrics { it.copy(thermalStatus = label) }
                     val cfg = app.configStore.current()
-                    if (cfg.thermalAutoThrottle &&
-                        status >= PowerManager.THERMAL_STATUS_SEVERE
-                    ) {
+                    if (!cfg.thermalAutoThrottle) return@OnThermalStatusChangedListener
+
+                    val prevRank = thermalSeverityRank(prev)
+                    val nextRank = thermalSeverityRank(label)
+                    val isAuto = cfg.cacheProfile == CacheProfile.AUTO
+
+                    if (nextRank > prevRank && (status >= PowerManager.THERMAL_STATUS_SEVERE || (isAuto && status >= PowerManager.THERMAL_STATUS_MODERATE))) {
+                        // Heating up: cancel any pending cool-down restore and apply throttle immediately.
+                        thermalRestoreJob?.cancel()
+                        thermalRestoreJob = null
                         serviceScope.launch {
                             val activeStreams = gatewayServer?.getActiveStreamCount() ?: 0
-                            val cooler = resolveEffectiveSettings(cfg)
-                            app.processManager.applyConfig(cfg, activeStreams = activeStreams, settingsOverride = cooler)
+                            val cooler = resolveEffectiveSettings(app.configStore.current())
+                            app.processManager.applyConfig(app.configStore.current(), activeStreams = activeStreams, settingsOverride = cooler)
+                        }
+                    } else if (nextRank < prevRank && prevRank >= 2) {
+                        // Bug #27 fix: cooling down restores full cache/connection settings after hysteresis delay.
+                        thermalRestoreJob?.cancel()
+                        thermalRestoreJob = serviceScope.launch {
+                            delay(THERMAL_COOLDOWN_HYSTERESIS_MS)
+                            if (!isActive || cleanedUp.get()) return@launch
+                            val latestCfg = app.configStore.current()
+                            val activeStreams = gatewayServer?.getActiveStreamCount() ?: 0
+                            val restored = resolveEffectiveSettings(latestCfg)
+                            app.processManager.applyConfig(latestCfg, activeStreams = activeStreams, settingsOverride = restored)
                         }
                     }
                 }
@@ -668,6 +764,9 @@ class RelayForegroundService : Service() {
         monitorJob?.cancel()
         monitorJob = null
 
+        thermalRestoreJob?.cancel()
+        thermalRestoreJob = null
+
         val broadcasterToStop = discoveryBroadcaster
         discoveryBroadcaster = null
 
@@ -735,15 +834,24 @@ class RelayForegroundService : Service() {
     }
 
     private fun acquireLocks() {
+        ensureWakeLockAcquired()
+        ensureWifiLockAcquired()
+    }
+
+    private fun ensureWakeLockAcquired() = synchronized(wakeLockGuard) {
+        val now = System.currentTimeMillis()
+        if (wakeLock?.isHeld == true && now - lastWakeLockAcquiredMs < WAKE_LOCK_RENEW_INTERVAL_MS) {
+            return
+        }
         try {
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "NuvioRelay::CpuLock").apply {
-                setReferenceCounted(false)
-                acquire(12L * 60L * 60L * 1000L)
-            }
+            val lock = wakeLock ?: (getSystemService(Context.POWER_SERVICE) as PowerManager)
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "NuvioRelay::CpuLock").apply {
+                    setReferenceCounted(false)
+                }.also { wakeLock = it }
+            lock.acquire(WAKE_LOCK_TIMEOUT_MS)
+            lastWakeLockAcquiredMs = now
         } catch (_: Exception) {
         }
-        ensureWifiLockAcquired()
     }
 
     private fun ensureWifiLockAcquired() = synchronized(wifiLockGuard) {
@@ -772,11 +880,14 @@ class RelayForegroundService : Service() {
     }
 
     private fun releaseLocks() {
-        try {
-            if (wakeLock?.isHeld == true) wakeLock?.release()
-        } catch (_: Exception) {
+        synchronized(wakeLockGuard) {
+            try {
+                if (wakeLock?.isHeld == true) wakeLock?.release()
+            } catch (_: Exception) {
+            }
+            wakeLock = null
+            lastWakeLockAcquiredMs = 0L
         }
-        wakeLock = null
 
         synchronized(wifiLockGuard) {
             try {
@@ -852,6 +963,10 @@ class RelayForegroundService : Service() {
         private const val NOTIFICATION_ID = 1001
         private const val CELLULAR_DEBOUNCE_MS = 4_000L
         private const val WIFI_LOCK_IDLE_RELEASE_MS = 3L * 60L * 1000L
+        private const val WAKE_LOCK_TIMEOUT_MS = 12L * 60L * 60L * 1000L
+        private const val WAKE_LOCK_RENEW_INTERVAL_MS = 6L * 60L * 60L * 1000L
+        private const val NOTIF_UPDATE_MIN_INTERVAL_MS = 5_000L
+        private const val THERMAL_COOLDOWN_HYSTERESIS_MS = 15_000L
 
         const val ACTION_START = "com.nuviorelay.action.START"
         const val ACTION_STOP = "com.nuviorelay.action.STOP"

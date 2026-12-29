@@ -150,11 +150,14 @@ class TorrServerProcessManager(
         return ok
     }
 
-    fun flushPendingConfigIfIdle(activeStreams: Int = activeStreamsProvider()): Boolean {
+    fun flushPendingConfigIfIdle(
+        activeStreams: Int = activeStreamsProvider(),
+        settingsOverride: com.nuviorelay.core.ResolvedEngineSettings? = null
+    ): Boolean {
         if (activeStreams > 0 || !_ready.value) return false
         val cfg = pendingConfig ?: return false
-        val override = pendingSettingsOverride
-        return applyConfig(cfg, activeStreams = 0, settingsOverride = override)
+        val freshOverride = settingsOverride ?: resolvedSettingsProvider(cfg)
+        return applyConfig(cfg, activeStreams = 0, settingsOverride = freshOverride)
     }
 
     private fun btRelevantSettingsEqual(current: org.json.JSONObject, desired: org.json.JSONObject): Boolean {

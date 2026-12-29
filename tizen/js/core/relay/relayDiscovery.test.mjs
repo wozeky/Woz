@@ -325,3 +325,111 @@ test("Layer 2 stops scanning immediately once any ready paired phone is found ev
     `Expected Layer 2 to stop early after finding ready phone, scanned ${res.diagnostics.layer2Scanned}`
   );
 });
+
+test("getTvNetworkProfile rejects stale saved mask/gateway when TV moved to a different subnet (Bug #1)", async () => {
+  const { getTvNetworkProfile, detectLocalSubnetPrefixes } = await import("./relayDiscovery.js");
+  const store = makeStore([]);
+  store.set({ lastSubnetPrefix: "10.0.0", lastSubnetMask: "255.255.0.0", lastGateway: "10.0.0.1" });
+  const profile = getTvNetworkProfile({
+    store,
+    runtime: { webapis: { network: { getIp: () => "192.168.50.10" } } }
+  });
+  assert.equal(profile.prefix, "192.168.50");
+  assert.equal(profile.subnetMask, "255.255.255.0");
+  assert.equal(profile.gateway, "");
+
+  const prefixes = detectLocalSubnetPrefixes({
+    store,
+    runtime: {},
+    tvProfile: { ip: "172.16.8.20", prefix: "172.16.8" }
+  });
+  assert.equal(prefixes[0], "172.16.8");
+});
+
+test("discoverAllLanPhones scans primary subnet via HTTP even when UDP returns one phone, skipping UDP IP (Bug #2)", async () => {
+  resetDiscoveryState();
+  const store = makeStore([]);
+  const scannedIps = [];
+  const found = await discoverAllLanPhones({
+    store,
+    runtime: { webapis: { network: { getIp: () => "192.168.1.2" } } },
+    allowUdpDiscovery: true,
+    concurrency: 16,
+    udpDiscoverImpl: async () => [
+      { deviceId: "udp-1", deviceName: "Phone UDP", ip: "192.168.1.100", port: 8765, engineReady: true, latencyMs: 3 }
+    ],
+    pingImpl: async (ip) => {
+      scannedIps.push(ip);
+      if (ip === "192.168.1.150") {
+        return { deviceId: "http-2", deviceName: "Phone HTTP", port: 8765, engineReady: true, latencyMs: 5 };
+      }
+      throw new Error("timeout");
+    }
+  });
+  assert.equal(found.length, 2);
+  assert.ok(found.some((d) => d.deviceId === "udp-1"));
+  assert.ok(found.some((d) => d.deviceId === "http-2"));
+  assert.ok(!scannedIps.includes("192.168.1.100"), "UDP-discovered IP must not be re-pinged over HTTP");
+  assert.ok(scannedIps.every((ip) => ip.startsWith("192.168.1.")), "Secondary subnets must not be scanned once devices are found");
+});
+
+test("buildSmartHostList obeys /25 boundaries and covers all 4 slices of /22 including intermediate .0/.255 (Bug #3)", async () => {
+  const { buildSmartHostList } = await import("./relayDiscovery.js");
+  const slash25 = buildSmartHostList({
+    ip: "192.168.1.140",
+    subnetMask: "255.255.255.128",
+    prefixLength: 25,
+    prefix: "192.168.1",
+    gateway: "192.168.1.129"
+  });
+  assert.ok(slash25.length > 0);
+  assert.ok(slash25.every((ip) => {
+    const last = Number(ip.split(".")[3]);
+    return last >= 129 && last <= 254;
+  }), "All /25 hosts must lie within 129..254");
+  assert.ok(!slash25.includes("192.168.1.128"));
+  assert.ok(!slash25.includes("192.168.1.255"));
+
+  const slash22 = buildSmartHostList({
+    ip: "10.0.0.50",
+    subnetMask: "255.255.252.0",
+    prefixLength: 22,
+    prefix: "10.0.0",
+    gateway: "10.0.0.1"
+  });
+  assert.equal(slash22.length, 768);
+  for (const third of [0, 1, 2, 3]) {
+    assert.ok(slash22.some((ip) => ip.startsWith(`10.0.${third}.1`)), `Expected /22 slice 10.0.${third}.x to be represented`);
+  }
+  assert.ok(!slash22.includes("10.0.0.0"));
+  assert.ok(!slash22.includes("10.0.3.255"));
+
+  const slash23 = buildSmartHostList({
+    ip: "192.168.0.50",
+    subnetMask: "255.255.254.0",
+    prefixLength: 23,
+    prefix: "192.168.0",
+    gateway: "192.168.0.1"
+  });
+  assert.ok(slash23.includes("192.168.0.255"), "Intermediate .255 host must be included in /23");
+  assert.ok(slash23.includes("192.168.1.0"), "Intermediate .0 host must be included in /23");
+  assert.ok(!slash23.includes("192.168.0.0"));
+  assert.ok(!slash23.includes("192.168.1.255"));
+});
+
+test("findReadyPairedPhone returns selected=null when only online phone has engineReady=false (Bug #4)", async () => {
+  resetDiscoveryState();
+  const store = makeStore([
+    { deviceId: "p-unready", name: "Unready", lastIp: "192.168.1.10", port: 8765, token: "t1", priority: 0 }
+  ]);
+  const res = await findReadyPairedPhone({
+    store,
+    allowSubnetScan: false,
+    allowUdpDiscovery: false,
+    pingImpl: async () => ({ deviceId: "p-unready", deviceName: "Unready", port: 8765, engineReady: false, latencyMs: 4 }),
+    statusImpl: async () => ({ engineReady: false })
+  });
+  assert.equal(res.online.length, 1);
+  assert.equal(res.selected, null);
+  assert.equal(res.diagnostics?.reason, "PHONES_FOUND_ENGINE_NOT_READY");
+});

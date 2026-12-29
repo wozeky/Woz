@@ -57,8 +57,8 @@ class RelayApp : Application() {
             configProvider = { configStore.current() },
             activeStreamsProvider = { RelayForegroundService.currentActiveStreams() },
             resolvedSettingsProvider = { cfg ->
+                val m = diagnostics.refreshDeviceStats()
                 if (cfg.cacheProfile == CacheProfile.AUTO) {
-                    val m = diagnostics.metrics.value
                     StreamHealthEngine.recommendAutoSettings(
                         availRamMb = m.sysRamAvailMb,
                         estimatedBitrateMbps = 15.0,
@@ -66,6 +66,10 @@ class RelayApp : Application() {
                         baseConfig = cfg,
                         thermalAutoThrottle = cfg.thermalAutoThrottle
                     )
+                } else if (cfg.thermalAutoThrottle && m.thermalStatus in setOf("SEVERE", "CRITICAL", "EMERGENCY", "SHUTDOWN")) {
+                    val base = cfg.resolve()
+                    val cappedConn = minOf(base.connectionsLimit, if (m.thermalStatus == "SEVERE") 26 else 20)
+                    base.copy(connectionsLimit = cappedConn)
                 } else {
                     cfg.resolve()
                 }

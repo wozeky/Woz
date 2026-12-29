@@ -61,21 +61,49 @@ function computeReliabilityScore(entry = {}) {
 
 export function createRelayPerformanceStore({ storage = null, storageKey = PERF_STORAGE_KEY } = {}) {
   const mem = createMemoryStorage();
+  let lastKnownAll = {};
+  let persistentWriteFailed = false;
 
   function resolveStorage() {
     return storage || getDefaultStorage() || mem;
   }
 
   function readAll() {
+    if (persistentWriteFailed) {
+      try {
+        const memRaw = mem.getItem(storageKey);
+        if (memRaw) {
+          const parsedMem = JSON.parse(memRaw);
+          if (parsedMem && typeof parsedMem === "object" && !Array.isArray(parsedMem)) {
+            return parsedMem;
+          }
+        }
+      } catch (_) {}
+      return { ...lastKnownAll };
+    }
     try {
       const raw = resolveStorage().getItem(storageKey);
       if (!raw) {
         return {};
       }
       const parsed = JSON.parse(raw);
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
-    } catch (_) {
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        mem.setItem(storageKey, JSON.stringify(parsed));
+        lastKnownAll = { ...parsed };
+        return parsed;
+      }
       return {};
+    } catch (_) {
+      try {
+        const memRaw = mem.getItem(storageKey);
+        if (memRaw) {
+          const parsedMem = JSON.parse(memRaw);
+          if (parsedMem && typeof parsedMem === "object" && !Array.isArray(parsedMem)) {
+            return parsedMem;
+          }
+        }
+      } catch (_) {}
+      return { ...lastKnownAll };
     }
   }
 
@@ -89,10 +117,14 @@ export function createRelayPerformanceStore({ storage = null, storageKey = PERF_
       });
       map = trimmed;
     }
+    const serialized = JSON.stringify(map);
+    mem.setItem(storageKey, serialized);
+    lastKnownAll = { ...map };
     try {
-      resolveStorage().setItem(storageKey, JSON.stringify(map));
+      resolveStorage().setItem(storageKey, serialized);
+      persistentWriteFailed = false;
     } catch (_) {
-      mem.setItem(storageKey, JSON.stringify(map));
+      persistentWriteFailed = true;
     }
   }
 

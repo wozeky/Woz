@@ -115,10 +115,13 @@ export function getTvNetworkProfile({ runtime = globalThis, store = RelaySetting
   } catch (_) {}
 
   const settings = store && typeof store.get === "function" ? store.get() : null;
-  if (!subnetMask && settings?.lastSubnetMask) subnetMask = settings.lastSubnetMask;
-  if (!gateway && settings?.lastGateway) gateway = settings.lastGateway;
+  const livePrefix = extractIpv4SubnetPrefix(ip);
+  const sameAsSavedSubnet = !livePrefix || (settings?.lastSubnetPrefix && livePrefix === settings.lastSubnetPrefix);
+  // Bug #1 fix: never reuse a saved subnet mask or gateway from a different subnet on a live TV IP.
+  if (!subnetMask && sameAsSavedSubnet && settings?.lastSubnetMask) subnetMask = settings.lastSubnetMask;
+  if (!gateway && sameAsSavedSubnet && settings?.lastGateway) gateway = settings.lastGateway;
 
-  const prefix = extractIpv4SubnetPrefix(ip) || settings?.lastSubnetPrefix || "";
+  const prefix = livePrefix || settings?.lastSubnetPrefix || "";
   const prefixLength = subnetMask ? netmaskToPrefixLength(subnetMask) : 24;
   const broadcast = ip ? computeNetworkBroadcast(ip, subnetMask || "255.255.255.0") : "";
 
@@ -150,7 +153,7 @@ export function buildPrioritizedHostList(subnetPrefix) {
 
 /**
  * Builds a CIDR-aware scan list capped at MAX_SMART_SCAN_HOSTS (768),
- * expanding /22 or /23 outward from the TV's own /24 slice first and skipping TV/gateway/network/broadcast.
+ * strictly obeying /22, /23, /24, /25..30 host boundaries and prioritizing DHCP ranges across slices.
  */
 export function buildSmartHostList(tvProfile = {}, { pairedPhones = [], maxHosts = MAX_SMART_SCAN_HOSTS } = {}) {
   const cap = Math.max(16, Math.min(MAX_SMART_SCAN_HOSTS, Number(maxHosts) || MAX_SMART_SCAN_HOSTS));
@@ -181,38 +184,87 @@ export function buildSmartHostList(tvProfile = {}, { pairedPhones = [], maxHosts
   const ipP = parseIpv4(tvProfile?.ip || "");
   const prefixLen = Math.max(8, Math.min(30, Number(tvProfile?.prefixLength) || 24));
 
-  if (tvPrefix && isValidIpv4Prefix(tvPrefix)) {
-    buildPrioritizedHostList(tvPrefix).forEach(pushIp);
-  }
-
-  // Expand outward to neighboring /24 slices when real mask is broader than /24 (/22, /23, etc.)
-  if (ipP && prefixLen < 24 && isPrivateIpv4Octets(ipP[0], ipP[1])) {
-    const maskU = prefixLen === 0 ? 0 : ((0xffffffff << (32 - prefixLen)) >>> 0);
+  if (ipP && isPrivateIpv4Octets(ipP[0], ipP[1])) {
+    const maskU = (0xffffffff << (32 - prefixLen)) >>> 0;
     const tvU = ipv4ToUint(ipP);
     const netU = (tvU & maskU) >>> 0;
     const bcastU = (netU | (~maskU >>> 0)) >>> 0;
+    const pushIfHost = (hostU) => {
+      if (hostU > netU && hostU < bcastU) {
+        pushIp(uintToIpv4(hostU >>> 0));
+      }
+    };
+
+    if (prefixLen > 24) {
+      // Bug #3 fix: for /25../30 strictly stay inside (netU, bcastU) and exclude subnet network/broadcast.
+      const basePrefix = `${ipP[0]}.${ipP[1]}.${ipP[2]}`;
+      if (isValidIpv4Prefix(basePrefix)) {
+        const netLast = netU & 255;
+        const bcastLast = bcastU & 255;
+        for (let i = 100; i <= 199 && out.length < cap; i += 1) {
+          if (i > netLast && i < bcastLast) pushIp(`${basePrefix}.${i}`);
+        }
+        for (let i = 2; i <= 99 && out.length < cap; i += 1) {
+          if (i > netLast && i < bcastLast) pushIp(`${basePrefix}.${i}`);
+        }
+        for (let i = 200; i <= 254 && out.length < cap; i += 1) {
+          if (i > netLast && i < bcastLast) pushIp(`${basePrefix}.${i}`);
+        }
+        if (1 > netLast && 1 < bcastLast) pushIp(`${basePrefix}.1`);
+      }
+      return out;
+    }
+
+    if (prefixLen === 24) {
+      if (tvPrefix && isValidIpv4Prefix(tvPrefix)) {
+        buildPrioritizedHostList(tvPrefix).forEach(pushIp);
+      }
+      return out;
+    }
+
+    // Bug #3 fix: for /22, /23 (prefixLen < 24), prioritize DHCP tiers across all slices outward from tvSlice
+    // so /22 never starves its 4th slice, and include valid intermediate .0/.255 host addresses.
     const tvSlice = (tvU >>> 8) & 0xffffff;
     const firstSlice = (netU >>> 8) & 0xffffff;
     const lastSlice = (bcastU >>> 8) & 0xffffff;
-
-    for (let offset = 1; offset <= 3 && out.length < cap; offset += 1) {
-      for (const candidateSlice of [tvSlice + offset, tvSlice - offset]) {
-        if (candidateSlice < firstSlice || candidateSlice > lastSlice) continue;
-        const a = (candidateSlice >>> 16) & 255;
-        const b = (candidateSlice >>> 8) & 255;
-        const c = candidateSlice & 255;
-        const slicePrefix = `${a}.${b}.${c}`;
-        if (isValidIpv4Prefix(slicePrefix)) {
-          buildPrioritizedHostList(slicePrefix).forEach(pushIp);
-        }
-      }
+    const slices = [tvSlice];
+    for (let offset = 1; offset <= (lastSlice - firstSlice) && slices.length < 16; offset += 1) {
+      if (tvSlice + offset <= lastSlice) slices.push(tvSlice + offset);
+      if (tvSlice - offset >= firstSlice) slices.push(tvSlice - offset);
     }
+
+    const validSlices = slices.filter((s) => isPrivateIpv4Octets((s >>> 16) & 255, (s >>> 8) & 255));
+    // Tier 1: DHCP range (.100-.199) on every slice
+    for (const s of validSlices) {
+      if (out.length >= cap) break;
+      const base = (s << 8) >>> 0;
+      for (let i = 100; i <= 199 && out.length < cap; i += 1) pushIfHost((base + i) >>> 0);
+    }
+    // Tier 2: .2-.99 on every slice
+    for (const s of validSlices) {
+      if (out.length >= cap) break;
+      const base = (s << 8) >>> 0;
+      for (let i = 2; i <= 99 && out.length < cap; i += 1) pushIfHost((base + i) >>> 0);
+    }
+    // Tier 3: .200-.254, .1, and valid intermediate .0 / .255 hosts
+    for (const s of validSlices) {
+      if (out.length >= cap) break;
+      const base = (s << 8) >>> 0;
+      for (let i = 200; i <= 254 && out.length < cap; i += 1) pushIfHost((base + i) >>> 0);
+      pushIfHost((base + 1) >>> 0);
+      pushIfHost(base >>> 0);
+      pushIfHost((base + 255) >>> 0);
+    }
+    return out;
   }
 
+  if (tvPrefix && isValidIpv4Prefix(tvPrefix)) {
+    buildPrioritizedHostList(tvPrefix).forEach(pushIp);
+  }
   return out;
 }
 
-export function detectLocalSubnetPrefixes({ pairedPhones = [], store = RelaySettingsStore, runtime = globalThis } = {}) {
+export function detectLocalSubnetPrefixes({ pairedPhones = [], store = RelaySettingsStore, runtime = globalThis, tvProfile = null } = {}) {
   const prefixes = [];
   const addPrefix = (candidate) => {
     const normalized = isValidIpv4Prefix(candidate) ? String(candidate).trim() : extractIpv4SubnetPrefix(candidate);
@@ -225,6 +277,10 @@ export function detectLocalSubnetPrefixes({ pairedPhones = [], store = RelaySett
     const tvIp = runtime?.webapis?.network?.getIp?.();
     if (tvIp) addPrefix(tvIp);
   } catch (_) {}
+
+  // Bug #1 fix: honor live network-info tvProfile when webapis.network.getIp() is unavailable.
+  if (tvProfile?.ip) addPrefix(tvProfile.ip);
+  if (tvProfile?.prefix) addPrefix(tvProfile.prefix);
 
   try {
     const settings = store && typeof store.get === "function" ? store.get() : null;
@@ -421,6 +477,7 @@ export async function findReadyPairedPhone({
         tvProfile.subnetMask = info.primary.netmask || tvProfile.subnetMask;
         tvProfile.prefixLength = netmaskToPrefixLength(tvProfile.subnetMask);
         tvProfile.prefix = extractIpv4SubnetPrefix(info.primary.ip) || tvProfile.prefix;
+        tvProfile.broadcast = computeNetworkBroadcast(tvProfile.ip, tvProfile.subnetMask);
       }
     } catch (_) {}
   }
@@ -523,13 +580,13 @@ export async function findReadyPairedPhone({
         : buildSmartHostList(tvProfile, { pairedPhones: candidates }).filter((ip) => !triedIps.has(ip));
 
     if (!hosts.length) {
-      const fallbackPrefix = detectLocalSubnetPrefix({ pairedPhones: candidates, store, runtime });
+      const fallbackPrefix = detectLocalSubnetPrefix({ pairedPhones: candidates, store, runtime, tvProfile });
       hosts = buildPrioritizedHostList(fallbackPrefix).filter((ip) => !triedIps.has(ip));
     }
 
     scannedSubnet = subnetPrefix && isValidIpv4Prefix(subnetPrefix)
       ? subnetPrefix
-      : (tvProfile.prefix ? `${tvProfile.prefix}.0/${tvProfile.prefixLength}` : detectLocalSubnetPrefix({ pairedPhones: candidates, store, runtime }));
+      : (tvProfile.prefix ? `${tvProfile.prefix}.0/${tvProfile.prefixLength}` : detectLocalSubnetPrefix({ pairedPhones: candidates, store, runtime, tvProfile }));
 
     await runWithConcurrency(hosts, concurrency, async (ip) => {
       // Stop scanning as soon as any ready paired phone is found so an offline
@@ -550,7 +607,8 @@ export async function findReadyPairedPhone({
   const online = rankOnlinePhones(Array.from(onlineByDeviceId.values()), { perfStore });
   const elapsedMs = Math.max(0, Date.now() - startedAt);
   const result = {
-    selected: online[0] || null,
+    // Bug #4 fix: never select a phone whose torrent engine is not ready.
+    selected: online.find((p) => p.engineReady === true) || null,
     online,
     scannedSubnet,
     elapsedMs,
@@ -587,11 +645,13 @@ export async function discoverAllLanPhones({
         tvProfile.subnetMask = info.primary.netmask || tvProfile.subnetMask;
         tvProfile.prefixLength = netmaskToPrefixLength(tvProfile.subnetMask);
         tvProfile.prefix = extractIpv4SubnetPrefix(info.primary.ip) || tvProfile.prefix;
+        tvProfile.broadcast = computeNetworkBroadcast(tvProfile.ip, tvProfile.subnetMask);
       }
     } catch (_) {}
   }
 
   const foundById = new Map();
+  const scannedIps = new Set();
   let matchedSubnetPrefix = "";
 
   const registerFound = (ping, ip) => {
@@ -635,21 +695,24 @@ export async function discoverAllLanPhones({
         for (const dev of udpDevices) {
           if (signal?.aborted) break;
           if (!dev?.deviceId || !dev?.ip) continue;
+          scannedIps.add(String(dev.ip).trim());
           registerFound(dev, dev.ip);
         }
       }
     } catch (_) {}
   }
 
-  // Layer 2: Smart CIDR-aware HTTP scan with multi-subnet fallback (handles routers with broadcast isolation)
+  // Layer 2: Smart CIDR-aware HTTP scan with multi-subnet fallback (handles routers with broadcast isolation).
+  // Bug #2 fix: always scan the primary subnet (prefixIndex === 0) even if UDP found a device so a second
+  // phone whose UDP broadcast was dropped is still discovered; only stop before secondary fallback subnets.
   const prefixes =
     subnetPrefix && isValidIpv4Prefix(subnetPrefix)
       ? [String(subnetPrefix).trim()]
-      : detectLocalSubnetPrefixes({ pairedPhones: settings.pairedPhones || [], store, runtime });
+      : detectLocalSubnetPrefixes({ pairedPhones: settings.pairedPhones || [], store, runtime, tvProfile });
 
-  const scannedIps = new Set();
-  for (const prefix of prefixes) {
-    if (signal?.aborted || foundById.size > 0) {
+  for (let prefixIndex = 0; prefixIndex < prefixes.length; prefixIndex += 1) {
+    const prefix = prefixes[prefixIndex];
+    if (signal?.aborted || (prefixIndex > 0 && foundById.size > 0)) {
       break;
     }
     const rawHosts =
